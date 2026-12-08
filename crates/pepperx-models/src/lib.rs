@@ -81,6 +81,11 @@ mod tests {
                 && model.kind == ModelKind::Cleanup
                 && model.install_path == "cleanup/Qwen3.5-9B-Q4_K_M.gguf"
         }));
+        assert!(models.iter().any(|model| {
+            model.id == "minicpm5-15b-a2.5b-q4_k_m.gguf"
+                && model.kind == ModelKind::Cleanup
+                && model.install_path == "cleanup/MiniCPM5-15B-A2.5B-Q4_K_M.gguf"
+        }));
     }
 
     #[test]

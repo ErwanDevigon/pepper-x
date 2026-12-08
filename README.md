@@ -7,7 +7,7 @@ Pepper X started from a strong base: a GNOME app, a local ASR engine, and a smal
 ## Recommended setup
 
 1. **ASR:** `fluid-speech-pro` or `parakeet-ultra`. Both are Parakeet TDT models in ONNX. They run as one pass on the finished recording. Leave **Use GPU for transcription** off. On a cached model the CPU pass is already very short, and this build does not keep those weights on the GPU yet. Turning the switch on asks ONNX Runtime for CUDA, then falls back to CPU when that session does not load. It does not reserve a multi-gigabyte VRAM block.
-2. **Cleanup:** `Qwen3.5-4B-Q4_K_M`, with **Use GPU for cleanup** on and the GPU layers set (100 on a 12 GB card is the setup measured below). This is the real GPU win. 2B is lighter. 9B is slower and not worth it for short dictation. 0.8B is the small CPU-era default and is easy to outgrow.
+2. **Cleanup:** `Qwen3.5-4B-Q4_K_M`, with **Use GPU for cleanup** on and the GPU layers set (100 on a 12 GB card is the setup measured below). This is the real GPU win. 2B is lighter. 9B is slower and not worth it for short dictation. 0.8B is the small CPU-era default and is easy to outgrow. `MiniCPM5-15B-A2.5B-Q4_K_M` is also in the catalog: stronger cleanup on short French dictation, about 8.5 GB on disk, and it needs a recent llama.cpp (see below). On a 12 GB card, **25 GPU layers** is enough and still feels fast once the model is resident.
 3. Leave the TDT model selected. The app loads it at startup and keeps the session for the life of the process. The next dictation reuses it. That cache, not a CUDA provider, is what makes transcription feel immediate.
 4. Quit from the panel menu (**Quit Pepper X**) or with `gapplication action com.obra.PepperX quit`. Warning: Do not suspend the process with Ctrl-Z: it holds an AT-SPI keyboard grab and the session input freezes until the process exits cleanly.
 
@@ -19,7 +19,7 @@ A fresh settings file leaves transcription on CPU and cleanup on the GPU. If **U
 
 - **Hold Alt+Super** (configurable) to record. Release to stop. There is also a toggle shortcut.
 - **Transcription** after release for Fluid Speech Pro and Parakeet Ultra. Nemotron streams during the hold, then flushes on release.
-- **Cleanup** with Qwen 3.5: fillers, punctuation, capitalization, self-corrections. The prompt closes the Qwen think block so the model does not answer with `Thinking Process:`.
+- **Cleanup** with Qwen 3.5 or MiniCPM5: fillers, punctuation, capitalization, self-corrections. The Qwen prompt closes the think block so the model does not answer with `Thinking Process:`. MiniCPM5 opens the `<|assistant-output|>` channel the same way.
 - **Insertion** into the focused widget: AT-SPI first, then a clipboard paste, then an XKB-aware uinput helper for apps that ignore accessibility.
 - **Widget context** for cleanup: the accessible text around the caret, not a screenshot.
 - **Optional speaker filter** (experimental).
@@ -71,10 +71,11 @@ Launch the app, open **Models**, and download anything missing. The catalog ids 
 | ASR | `parakeet-ultra` | TDT ONNX, ~2.4 GB, same runtime path as Fluid |
 | ASR | Nemotron 0.6B int8 | ~850 MB, streaming, CPU in this build |
 | ASR | Nemotron 3.5 multilingual int8 | Streaming, language dropdown (`fr-FR` default, or `auto`) |
-| Cleanup | `qwen3.5-4b-q4_k_m.gguf` | Recommended, GPU on by default |
+| Cleanup | `qwen3.5-4b-q4_k_m.gguf` | Recommended default, GPU on by default |
 | Cleanup | `qwen3.5-2b-q4_k_m.gguf` | ~1.3 GB, faster, lighter |
 | Cleanup | `qwen3.5-9b-q4_k_m.gguf` | ~5.3 GB, slower on short dictation |
 | Cleanup | `qwen3.5-0.8b-q4_k_m.gguf` | ~500 MB |
+| Cleanup | `minicpm5-15b-a2.5b-q4_k_m.gguf` | ~8.5 GB MoE; needs llama.cpp **b12847+** (`minicpm5_moe`) |
 
 ## Install
 
@@ -99,7 +100,7 @@ sudo dnf install \
   wl-clipboard xclip
 ```
 
-`libclang` is required by `llama-cpp-sys-4`. `wl-clipboard` or `xclip` lets the uinput helper paste characters the current layout cannot type.
+`wl-clipboard` or `xclip` lets the uinput helper paste characters the current layout cannot type.
 
 Your user must be in the `input` group, and uinput needs a udev rule. Log out after the group change.
 
@@ -110,15 +111,24 @@ echo 'SUBSYSTEM=="input", ATTRS{name}=="Pepper X virtual keyboard", ENV{ID_INPUT
 sudo udevadm control --reload-rules
 ```
 
-### GPU build
+### GPU build and llama.cpp
 
-Cleanup uses llama.cpp CUDA in `pepperx-cleanup-helper`. ASR CUDA uses the ONNX Runtime CUDA provider inside `pepper-x` (`parakeet-rs` feature `cuda`). Both are on in the default `Cargo.toml`. You need a working `nvidia-smi` and, for the cleanup helper, a CUDA toolkit (`nvcc`, `libcudart`). If the toolkit is not in `/usr/local/cuda`:
+Cleanup no longer vendors llama.cpp through crates.io. `pepperx-cleanup-helper` links the shared libraries from a local llama.cpp CUDA build (`libllama.so` and friends). ASR CUDA still uses the ONNX Runtime CUDA provider inside `pepper-x` (`parakeet-rs` feature `cuda`).
+
+1. Build [llama.cpp](https://github.com/ggml-org/llama.cpp) with `GGML_CUDA=ON`. Set `PEPPERX_LLAMA_DIR` to that source root; the helper links `$PEPPERX_LLAMA_DIR/build-cuda/bin` (`libllama.so`, `libggml*.so`). If unset, the build falls back to `/home/erwan/llama.cpp` on this machine.
+2. For **MiniCPM5** (`minicpm5_moe`), that tree must be **b12847 or newer** (PR [#32644](https://github.com/ggml-org/llama.cpp/pull/32644), merged 2026-11-29). Older `llama-server` / `libllama` builds fail with unknown architecture `minicpm5_moe`. Qwen GGUFs work on older builds; MiniCPM5 does not.
+3. You need a working `nvidia-smi`. The CUDA toolkit is required to compile llama.cpp itself, not to link the Pepper X helper once `libllama.so` exists.
 
 ```sh
-CUDA_HOME=/opt/cuda cargo build --release
+# example llama.cpp CUDA build (once)
+cmake -S /path/to/llama.cpp -B /path/to/llama.cpp/build-cuda \
+  -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON
+cmake --build /path/to/llama.cpp/build-cuda --target llama-server -j
+
+PEPPERX_LLAMA_DIR=/path/to/llama.cpp cargo build --release -p pepperx-cleanup-helper
 ```
 
-CPU-only cleanup: remove `"cuda"` from `llama-cpp-4` and `llama-cpp-sys-4` in `crates/pepperx-cleanup-helper/Cargo.toml`. CPU-only ASR: remove `"cuda"` from `parakeet-rs` in `crates/pepperx-asr/Cargo.toml`. Vulkan for AMD or Intel cleanup is not on by default; see the comment in the cleanup-helper manifest.
+CPU-only helper (CI / machines without that tree): `cargo build -p pepperx-cleanup-helper --no-default-features`. That binary compiles, but it cannot load a GGUF until you rebuild with the `system-llama` / `cuda` feature against a real `libllama`. CPU-only ASR: remove `"cuda"` from `parakeet-rs` in `crates/pepperx-asr/Cargo.toml`.
 
 ### Build and install
 
@@ -141,7 +151,7 @@ Log out and back in once so GNOME Shell loads the extension. Shell keeps extensi
 pepper-x
 ```
 
-On startup the app starts the extension, prewarms the Qwen helper, and preloads the selected TDT model when that directory is a Parakeet layout. Default shortcut: hold Alt+Super.
+On startup the app starts the extension, prewarms the cleanup helper, and preloads the selected TDT model when that directory is a Parakeet layout. Default shortcut: hold Alt+Super.
 
 Only errors go to the terminal unless you ask for more:
 
@@ -180,7 +190,7 @@ pepper-x --rerun-archived-run <run-id>
 ## Architecture
 
 - **`pepper-x`** — GTK4 / libadwaita. Recording, settings, history, and the ONNX ASR session.
-- **`pepperx-cleanup-helper`** — long-lived llama.cpp process for Qwen. It is separate so ONNX Runtime and llama.cpp do not share one process.
+- **`pepperx-cleanup-helper`** — long-lived process linked to your local llama.cpp (`libllama`). It runs cleanup GGUFs (Qwen, MiniCPM5, …). It is separate so ONNX Runtime and llama.cpp do not share one process.
 - **`pepperx-uinput-helper`** — long-lived virtual keyboard.
 - **`pepperx@obra`** — GNOME Shell extension: panel menu, status pill, D-Bus.
 
@@ -188,7 +198,7 @@ pepper-x --rerun-archived-run <run-id>
 | --- | --- |
 | `pepperx-asr` | Nemotron streaming, Parakeet TDT batch, CUDA session cache |
 | `pepperx-cleanup` | Prompt assembly and the helper protocol |
-| `pepperx-cleanup-helper` | Qwen inference |
+| `pepperx-cleanup-helper` | GGUF cleanup via system `libllama` |
 | `pepperx-audio` | PipeWire capture |
 | `pepperx-corrections` | Replacement lists |
 | `pepperx-models` | Catalog, download, readiness |

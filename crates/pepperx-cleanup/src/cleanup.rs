@@ -228,7 +228,7 @@ pub fn cleanup_prompt(request: &CleanupRequest) -> String {
 
     let system_prompt = sections.join("\n\n");
     let transcript = request.transcript_text.trim();
-    format_chat_prompt(&system_prompt, transcript)
+    format_chat_prompt(&system_prompt, transcript, &request.model_path)
 }
 
 /// Build just the system prompt portion (for prefilling the KV cache).
@@ -268,12 +268,27 @@ pub fn cleanup_system_prompt(request: &CleanupRequest) -> String {
     format!("<|im_start|>system\n{system_prompt}<|im_end|>\n<|im_start|>user\n")
 }
 
-fn format_chat_prompt(system_prompt: &str, transcript: &str) -> String {
+fn format_chat_prompt(system_prompt: &str, transcript: &str, model_path: &Path) -> String {
+    // MiniCPM5 puts the final answer after <|assistant-output|>. Prefill that
+    // marker so generation starts on the transcript instead of the marker alone.
+    let assistant_tail = if uses_assistant_output_channel(model_path) {
+        "<|im_start|>assistant\n<think>\n\n</think>\n\n<|assistant-output|>"
+    } else {
+        "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    };
     format!(
         "<|im_start|>system\n{system_prompt}<|im_end|>\n\
          <|im_start|>user\n<USER-INPUT>\n{transcript}\n</USER-INPUT><|im_end|>\n\
-         <|im_start|>assistant\n<think>\n\n</think>\n\n"
+         {assistant_tail}"
     )
+}
+
+fn uses_assistant_output_channel(model_path: &Path) -> bool {
+    model_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| name.to_ascii_lowercase().contains("minicpm"))
+        .unwrap_or(false)
 }
 
 fn prompt_preamble(profile: &str) -> &'static str {

@@ -98,6 +98,25 @@ mod cleanup_runtime {
     }
 
     #[test]
+    fn cleanup_prompt_opens_minicpm_assistant_output_channel() {
+        let prompt = cleanup_prompt(&CleanupRequest {
+            transcript_text: "bonjour".into(),
+            model_path: PathBuf::from("/tmp/cleanup/MiniCPM5-15B-A2.5B-Q4_K_M.gguf"),
+            supporting_context_text: None,
+            ocr_text: None,
+            correction_memory_text: None,
+            prompt_profile: ORDINARY_DICTATION_PROMPT_PROFILE.into(),
+            custom_prompt_text: None,
+            cleanup_use_gpu: false,
+            cleanup_gpu_layers: 0,
+        });
+
+        assert!(prompt.ends_with(
+            "<|im_start|>assistant\n<think>\n\n</think>\n\n<|assistant-output|>"
+        ));
+    }
+
+    #[test]
     fn cleanup_prompt_includes_filler_word_rules() {
         let prompt = cleanup_prompt(&CleanupRequest {
             transcript_text: "test".into(),

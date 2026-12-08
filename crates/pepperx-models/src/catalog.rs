@@ -39,7 +39,7 @@ pub struct CatalogModel {
     pub download_files: &'static [(&'static str, &'static str)],
 }
 
-const SUPPORTED_MODELS: [CatalogModel; 11] = [
+const SUPPORTED_MODELS: [CatalogModel; 12] = [
     // === DEFAULT ASR MODEL ===
     // Nemotron 3.5 0.6B Multilingual INT8 (smcleod) - Recommended default
     CatalogModel {
@@ -252,6 +252,22 @@ const SUPPORTED_MODELS: [CatalogModel; 11] = [
         download_artifact: DownloadArtifact {
             url: "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/main/Qwen3.5-9B-Q4_K_M.gguf",
             file_name: "Qwen3.5-9B-Q4_K_M.gguf",
+            kind: DownloadArtifactKind::File,
+            strip_prefix: None,
+        },
+        download_files: &[],
+    },
+
+    // Local cleanup: MiniCPM5 15B-A2.5B (already on disk; not the default)
+    CatalogModel {
+        id: "minicpm5-15b-a2.5b-q4_k_m.gguf",
+        kind: ModelKind::Cleanup,
+        install_path: "cleanup/MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
+        required_files: &[],
+        install_layout: InstallLayout::File,
+        download_artifact: DownloadArtifact {
+            url: "https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GGUF/resolve/main/MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
+            file_name: "MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
             kind: DownloadArtifactKind::File,
             strip_prefix: None,
         },

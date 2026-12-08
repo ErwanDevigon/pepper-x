@@ -1,24 +1,41 @@
+use std::env;
+use std::path::PathBuf;
+use std::process::Command;
+
 fn main() {
-    if cfg!(target_os = "macos") || std::env::var("CARGO_FEATURE_CUDA").is_err() {
+    println!("cargo:rerun-if-env-changed=PEPPERX_LLAMA_DIR");
+    println!("cargo:rerun-if-changed=src/llama_shim.c");
+
+    if env::var("CARGO_FEATURE_SYSTEM_LLAMA").is_err() {
         return;
     }
 
-    // llama-cpp-sys-4 links ggml-cuda statically but does not propagate CUDA toolkit
-    // libraries. Use link-args (not link-lib) so they appear after the .cu objects in
-    // libllama_cpp_sys_4.rlib — required for relocatable device code.
-    let cuda_root = std::env::var("CUDA_HOME")
-        .or_else(|_| std::env::var("CUDA_PATH"))
-        .unwrap_or_else(|_| "/usr/local/cuda".to_string());
+    let root =
+        env::var("PEPPERX_LLAMA_DIR").unwrap_or_else(|_| "/home/erwan/llama.cpp".to_string());
+    let lib_dir = PathBuf::from(&root).join("build-cuda/bin");
+    let include = PathBuf::from(&root).join("include");
+    let ggml_include = PathBuf::from(&root).join("ggml/include");
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    let object = out_dir.join("llama_shim.o");
+    let source = PathBuf::from("src/llama_shim.c");
 
-    println!("cargo:rustc-link-search=native={cuda_root}/lib64");
-    println!("cargo:rustc-link-search=native={cuda_root}/lib");
+    let status = Command::new("cc")
+        .arg("-O2")
+        .arg("-fPIC")
+        .arg("-c")
+        .arg(&source)
+        .arg("-o")
+        .arg(&object)
+        .arg(format!("-I{}", include.display()))
+        .arg(format!("-I{}", ggml_include.display()))
+        .status()
+        .expect("cc failed to start");
+    if !status.success() {
+        panic!("failed to compile llama_shim.c against {root}");
+    }
 
-    println!("cargo:rustc-link-arg=-Wl,--start-group");
-    println!("cargo:rustc-link-arg=-lcudadevrt");
-    println!("cargo:rustc-link-arg=-lcudart_static");
-    println!("cargo:rustc-link-arg=-lcublas_static");
-    println!("cargo:rustc-link-arg=-lcublasLt_static");
-    println!("cargo:rustc-link-arg=-lculibos");
-    println!("cargo:rustc-link-arg=-Wl,--end-group");
-    println!("cargo:rustc-link-arg=-lcuda");
+    println!("cargo:rustc-link-search=native={}", lib_dir.display());
+    println!("cargo:rustc-link-lib=dylib=llama");
+    println!("cargo:rustc-link-arg={}", object.display());
+    println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib_dir.display());
 }

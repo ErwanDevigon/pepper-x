@@ -11,19 +11,12 @@ path = "src/main.rs"
 
 [features]
 default = ["cuda"]
-cuda = ["llama-cpp-4/cuda", "llama-cpp-sys-4/cuda"]
+# CUDA lives in the already-built libggml-cuda.so next to this machine's llama.cpp.
+cuda = ["system-llama"]
+system-llama = []
 
 [dependencies]
 pepperx-platform = { path = "../pepperx-platform" }
-# GPU backends for llama.cpp (see README.md § "GPU acceleration for cleanup"):
-#   cuda   — NVIDIA GPUs; requires CUDA toolkit at build time (nvcc, libcudart).
-#            On by default. CI passes --no-default-features.
-#   vulkan — AMD/Intel; disabled here (needs glslc from shaderc / Vulkan SDK).
-llama-cpp-4 = { version = "0.3.2", default-features = false, features = ["native"] }
-llama-cpp-sys-4 = { version = "0.3.2", default-features = false, features = ["native"] }
 num_cpus = "1.16"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
-
-[dev-dependencies]
-llama-cpp-4 = { version = "0.3.2", default-features = false, features = ["native"] }
