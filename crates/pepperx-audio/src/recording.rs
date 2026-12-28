@@ -857,6 +857,8 @@ fn materialize_recording_artifact(
         &captured_audio.interleaved_samples,
         captured_audio.channel_count,
     );
+    let mono_samples =
+        strip_leading_capture_transient(&mono_samples, captured_audio.sample_rate_hz);
     let spec = hound::WavSpec {
         channels: 1,
         sample_rate: captured_audio.sample_rate_hz,
@@ -912,6 +914,221 @@ fn mix_to_mono(interleaved_samples: &[f32], channel_count: u16) -> Vec<f32> {
 fn float_to_i16(sample: f32) -> i16 {
     let clamped = sample.clamp(-1.0, 1.0);
     (clamped * i16::MAX as f32).round() as i16
+}
+
+/// Drop the ADC wake-up transient that appears when the capture node was
+/// suspended. Those windows sit near full scale with almost no zero crossings,
+/// so the first spoken words never reach the recognizer.
+#[cfg(any(test, target_os = "linux"))]
+fn strip_leading_capture_transient(samples: &[f32], sample_rate_hz: u32) -> Vec<f32> {
+    let skip = leading_capture_transient_samples(samples, sample_rate_hz);
+    samples[skip..].to_vec()
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn leading_capture_transient_samples(samples: &[f32], sample_rate_hz: u32) -> usize {
+    if sample_rate_hz == 0 || samples.is_empty() {
+        return 0;
+    }
+
+    let window = (sample_rate_hz as usize / 50).max(1);
+    let max_skip = (sample_rate_hz as usize * 5 / 2).min(samples.len());
+    let mut offset = 0;
+    while offset + window <= max_skip {
+        if !window_is_capture_transient(&samples[offset..offset + window]) {
+            break;
+        }
+        offset += window;
+    }
+    offset
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn window_is_capture_transient(chunk: &[f32]) -> bool {
+    if chunk.is_empty() {
+        return false;
+    }
+
+    let mut peak = 0.0_f32;
+    let mut zero_crossings = 0_usize;
+    for (index, sample) in chunk.iter().enumerate() {
+        peak = peak.max(sample.abs());
+        if index > 0 && (chunk[index - 1] >= 0.0) != (*sample >= 0.0) {
+            zero_crossings += 1;
+        }
+    }
+
+    let zero_crossing_rate = zero_crossings as f32 / chunk.len() as f32;
+    peak >= 0.08 && zero_crossing_rate < 0.01
+}
+
+/// Holds the capture node open so PipeWire does not suspend the microphone
+/// between dictations. A suspended capture wake-up can saturate the first seconds
+/// of the next recording.
+pub struct CaptureKeepalive {
+    #[cfg(target_os = "linux")]
+    control_sender: pw::channel::Sender<KeepaliveCommand>,
+    #[cfg(target_os = "linux")]
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "linux")]
+enum KeepaliveCommand {
+    Stop,
+}
+
+impl CaptureKeepalive {
+    pub fn start(selected_microphone: Option<SelectedMicrophone>) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            start_linux_capture_keepalive(selected_microphone)
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = selected_microphone;
+            Self {}
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn start_linux_capture_keepalive(
+    selected_microphone: Option<SelectedMicrophone>,
+) -> CaptureKeepalive {
+    let (control_sender, control_receiver) = pw::channel::channel();
+    let (ready_sender, ready_receiver) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        run_capture_keepalive(selected_microphone, control_receiver, ready_sender);
+    });
+
+    let _ = ready_receiver.recv_timeout(Duration::from_millis(3500));
+    CaptureKeepalive {
+        control_sender,
+        worker: Some(worker),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_capture_keepalive(
+    selected_microphone: Option<SelectedMicrophone>,
+    control_receiver: pw::channel::Receiver<KeepaliveCommand>,
+    ready_sender: mpsc::Sender<()>,
+) {
+    pw::init();
+
+    let mainloop = match pw::main_loop::MainLoopRc::new(None) {
+        Ok(mainloop) => mainloop,
+        Err(error) => {
+            eprintln!("[Pepper X] capture keepalive main loop failed: {error}");
+            let _ = ready_sender.send(());
+            return;
+        }
+    };
+    let context = match pw::context::ContextRc::new(&mainloop, None) {
+        Ok(context) => context,
+        Err(error) => {
+            eprintln!("[Pepper X] capture keepalive context failed: {error}");
+            let _ = ready_sender.send(());
+            return;
+        }
+    };
+    let core = match context.connect_rc(None) {
+        Ok(core) => core,
+        Err(error) => {
+            eprintln!("[Pepper X] capture keepalive connect failed: {error}");
+            let _ = ready_sender.send(());
+            return;
+        }
+    };
+
+    let target_node_id =
+        match resolve_selected_node_id(&core, &mainloop, selected_microphone.as_ref()) {
+            Ok(node_id) => node_id,
+            Err(error) => {
+                eprintln!("[Pepper X] capture keepalive microphone lookup failed: {error}");
+                let _ = ready_sender.send(());
+                return;
+            }
+        };
+
+    let captured_audio = Rc::new(RefCell::new(CapturedAudio::default()));
+    let recording_error = Rc::new(RefCell::new(None::<RecordingError>));
+    let (stream, _listener) = match configure_capture_stream(
+        &core,
+        &mainloop,
+        &captured_audio,
+        &recording_error,
+        target_node_id,
+        None,
+    ) {
+        Ok(stream) => stream,
+        Err(error) => {
+            eprintln!("[Pepper X] capture keepalive stream failed: {error}");
+            let _ = ready_sender.send(());
+            return;
+        }
+    };
+
+    let stop_requested = Rc::new(Cell::new(false));
+    let _control = control_receiver.attach(mainloop.loop_(), {
+        let mainloop = mainloop.clone();
+        let stop_requested = stop_requested.clone();
+        move |command| match command {
+            KeepaliveCommand::Stop => {
+                stop_requested.set(true);
+                mainloop.quit();
+            }
+        }
+    });
+
+    let started_at = Instant::now();
+    let mut ready_sent = false;
+    while !stop_requested.get() {
+        if recording_error.borrow().is_some() {
+            break;
+        }
+
+        let settled = {
+            let mut audio = captured_audio.borrow_mut();
+            let sample_rate = if audio.sample_rate_hz == 0 {
+                16_000
+            } else {
+                audio.sample_rate_hz
+            };
+            let settled = audio.interleaved_samples.len() >= sample_rate as usize / 10
+                && leading_capture_transient_samples(&audio.interleaved_samples, sample_rate) == 0;
+            if audio.interleaved_samples.len() > sample_rate as usize {
+                let keep_from = audio.interleaved_samples.len() - sample_rate as usize / 5;
+                audio.interleaved_samples.drain(..keep_from);
+            }
+            settled
+        };
+
+        if !ready_sent && (settled || started_at.elapsed() >= Duration::from_millis(2500)) {
+            let _ = ready_sender.send(());
+            ready_sent = true;
+        }
+
+        mainloop.loop_().iterate(Duration::from_millis(20));
+    }
+
+    if !ready_sent {
+        let _ = ready_sender.send(());
+    }
+    let _ = stream.disconnect();
+}
+
+impl Drop for CaptureKeepalive {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = self.control_sender.send(KeepaliveCommand::Stop);
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1011,6 +1228,34 @@ mod recording_runtime {
 
         assert_eq!(sample.normalized_level(), 0.5);
         assert!(sample.signal_present());
+    }
+
+    #[test]
+    fn leading_capture_transient_is_removed_before_speech() {
+        let sample_rate = 16_000;
+        let mut samples = vec![-1.0; sample_rate]; // 1s of wake-up rail
+        samples.extend(std::iter::repeat(0.2).take(sample_rate / 2)); // decaying DC
+        let speech_start = samples.len();
+        for index in 0..sample_rate / 2 {
+            let sample = if index % 2 == 0 { 0.2 } else { -0.2 };
+            samples.push(sample);
+        }
+
+        let stripped = strip_leading_capture_transient(&samples, sample_rate as u32);
+        assert!(stripped.len() < samples.len());
+        assert_eq!(
+            stripped.first().copied(),
+            samples.get(speech_start).copied()
+        );
+    }
+
+    #[test]
+    fn ordinary_speech_prefix_is_kept() {
+        let samples: Vec<f32> = (0..1600)
+            .map(|index| if index % 2 == 0 { 0.15 } else { -0.12 })
+            .collect();
+        let stripped = strip_leading_capture_transient(&samples, 16_000);
+        assert_eq!(stripped, samples);
     }
 
     fn unique_wav_path(suffix: &str) -> PathBuf {

@@ -370,6 +370,7 @@ where
     F: FnOnce() -> std::io::Result<()>,
 {
     let settings = crate::settings::AppSettings::load_or_default();
+    let _capture_keepalive = pepperx_audio::CaptureKeepalive::start(selected_microphone.clone());
     let runtime = LiveRuntimeHandle::new(
         selected_microphone,
         SharedLiveStatus::new(),

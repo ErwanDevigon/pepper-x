@@ -1268,11 +1268,7 @@ fn populate_detail_for_run(
             "Originally cleaned with {} \u{2014} {}",
             cleanup.model_name, elapsed_str
         ));
-        original_cleaned_label.set_label(
-            cleanup
-                .cleaned_text()
-                .unwrap_or("Cleanup failed for this run."),
-        );
+        original_cleaned_label.set_label(&history_cleanup_detail(cleanup));
     } else {
         cleanup_subtitle.set_label("");
         original_cleaned_label.set_label("No cleanup transcript for this run.");
@@ -1894,8 +1890,8 @@ fn sort_runs_newest_first(runs: &mut [ArchivedRun]) {
 fn build_history_row(run: &ArchivedRun) -> gtk::ListBoxRow {
     let row = gtk::ListBoxRow::new();
     let action_row = adw::ActionRow::builder()
-        .title(history_row_title(run))
-        .subtitle(history_row_subtitle(run))
+        .title(glib::markup_escape_text(&history_row_title(run)))
+        .subtitle(glib::markup_escape_text(&history_row_subtitle(run)))
         .activatable(false)
         .build();
     row.set_child(Some(&action_row));
@@ -1918,9 +1914,35 @@ fn history_row_title(run: &ArchivedRun) -> String {
 }
 
 fn history_row_subtitle(run: &ArchivedRun) -> String {
-    format!(
+    let subtitle = format!(
         "{} \u{2022} {} ms",
         run.entry.model_name, run.entry.elapsed_ms
+    );
+    if run
+        .entry
+        .cleanup
+        .as_ref()
+        .is_some_and(|cleanup| !cleanup.succeeded)
+    {
+        format!("{subtitle} \u{2022} Cleanup failed")
+    } else {
+        subtitle
+    }
+}
+
+fn history_cleanup_detail(cleanup: &crate::transcript_log::CleanupDiagnostics) -> String {
+    if let Some(cleaned) = cleanup.cleaned_text() {
+        return cleaned.to_string();
+    }
+    let settings = AppSettings::load_or_default();
+    let reason = cleanup
+        .failure_reason
+        .as_deref()
+        .unwrap_or("unknown cleanup failure");
+    crate::transcription::cleanup_failure_notice(
+        reason,
+        pepperx_cleanup::clamp_cleanup_context_tokens(settings.cleanup_context_tokens),
+        settings.cleanup_use_gpu,
     )
 }
 
@@ -2446,6 +2468,33 @@ mod history_view_tests {
     fn word_diff_removed_word_highlighted() {
         let ops = word_diff("hello brave world", "hello world");
         assert!(ops.contains(&DiffOp::Removed("brave")));
+    }
+
+    #[test]
+    fn history_row_title_escapes_chat_tags_for_pango() {
+        let run = archived_run(
+            "markup-row",
+            1,
+            "raw",
+            Some("C'est possible.</|assistant-output|>"),
+            "uinput-text",
+        );
+        let escaped = glib::markup_escape_text(&history_row_title(&run)).to_string();
+        assert!(escaped.contains("&lt;/|assistant-output|&gt;"));
+        assert!(!escaped.contains("</|assistant-output|>"));
+    }
+
+    #[test]
+    fn history_row_subtitle_marks_a_failed_cleanup() {
+        let mut run = archived_run("cleanup-failed", 1, "raw dictation", None, "uinput-text");
+        run.entry.cleanup = Some(CleanupDiagnostics::failed(
+            "llama.cpp",
+            "MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
+            "failed to create context",
+        ));
+        assert!(history_row_subtitle(&run).contains("Cleanup failed"));
+        assert!(history_cleanup_detail(run.entry.cleanup.as_ref().unwrap())
+            .contains("raw dictation was inserted"));
     }
 
     #[test]

@@ -19,19 +19,57 @@ fn verbose_logging() -> bool {
 const CLEANUP_BACKEND_NAME: &str = "llama.cpp";
 pub const ORDINARY_DICTATION_PROMPT_PROFILE: &str = "ordinary-dictation";
 pub const LITERAL_DICTATION_PROMPT_PROFILE: &str = "literal-dictation";
-/// Token budget for cleaned output. French transcripts with accents need more
-/// headroom than short English phrases; keep bounded for interactive latency.
-const CLEANUP_MAX_TOKENS: usize = 512;
+/// Default cleanup context window, in tokens.
+pub const DEFAULT_CLEANUP_CONTEXT_TOKENS: u32 = 4096;
+/// Smallest context window accepted from settings or the helper protocol.
+pub const MIN_CLEANUP_CONTEXT_TOKENS: u32 = 2048;
+/// Largest context window accepted from settings or the helper protocol.
+pub const MAX_CLEANUP_CONTEXT_TOKENS: u32 = 16384;
+/// Tokens kept free for the cleanup prompt so generated text stays inside n_ctx.
+const CLEANUP_PROMPT_RESERVE_TOKENS: usize = 1280;
 const CLEANUP_OCR_CONTEXT_LIMIT: usize = 4000;
 const CLEANUP_CORRECTION_MEMORY_LIMIT: usize = 2048;
 const CLEANUP_CUSTOM_PROMPT_LIMIT: usize = 2048;
 /// Low temperature keeps cleanup deterministic (punctuation/accents stable).
 const CLEANUP_TEMPERATURE: f32 = 0.0;
-/// Soft char budget per cleanup helper call. Leaves room for the system prompt
-/// + chat template under the helper's n_ctx/n_batch of 2048 tokens.
-const CLEANUP_TRANSCRIPT_CHUNK_CHARS: usize = 2400;
-/// One helper chunk. A silent llama must not hold the process-global session lock longer than this.
+/// Soft char budget per cleanup helper call at a 2048-token context.
+/// Larger windows scale this budget linearly.
+const CLEANUP_TRANSCRIPT_CHUNK_CHARS_AT_2048: usize = 2400;
+/// Prefill and other short helper calls. A silent llama must not hold the
+/// process-global session lock longer than this.
 pub(crate) const CLEANUP_HELPER_CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Clamp a stored or requested context size into the supported range.
+/// Zero means "unset" and becomes the default.
+pub fn clamp_cleanup_context_tokens(value: u32) -> u32 {
+    if value == 0 {
+        DEFAULT_CLEANUP_CONTEXT_TOKENS
+    } else {
+        value.clamp(MIN_CLEANUP_CONTEXT_TOKENS, MAX_CLEANUP_CONTEXT_TOKENS)
+    }
+}
+
+/// Character budget for one cleanup chunk at this context size.
+pub fn cleanup_chunk_chars(context_tokens: u32) -> usize {
+    let tokens = clamp_cleanup_context_tokens(context_tokens) as usize;
+    tokens.saturating_mul(CLEANUP_TRANSCRIPT_CHUNK_CHARS_AT_2048)
+        / MIN_CLEANUP_CONTEXT_TOKENS as usize
+}
+
+/// Generated-token budget that still leaves room for the prompt.
+pub fn cleanup_max_output_tokens(context_tokens: u32) -> usize {
+    let tokens = clamp_cleanup_context_tokens(context_tokens) as usize;
+    tokens
+        .saturating_sub(CLEANUP_PROMPT_RESERVE_TOKENS)
+        .max(512)
+}
+
+/// App-side wait for one generate call. Longer than the helper's own stop.
+pub fn cleanup_helper_generate_timeout(context_tokens: u32) -> Duration {
+    let max_tokens = cleanup_max_output_tokens(context_tokens);
+    let extra_secs = (max_tokens.saturating_sub(512) / 16) as u64;
+    Duration::from_secs((30 + extra_secs).min(120))
+}
 
 const DEFAULT_CLEANUP_HELPER_BIN: &str = "/usr/libexec/pepper-x/pepperx-cleanup-helper";
 
@@ -46,6 +84,8 @@ pub struct CleanupRequest {
     pub custom_prompt_text: Option<String>,
     pub cleanup_use_gpu: bool,
     pub cleanup_gpu_layers: u32,
+    pub cleanup_op_offload: bool,
+    pub cleanup_context_tokens: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,11 +134,12 @@ impl CleanupError {
         match self {
             Self::MissingModelConfiguration
             | Self::UnsupportedModel(_)
-            | Self::MissingModelPath(_)
             | Self::EmptyTranscript
             | Self::SubprocessError { .. }
             | Self::HelperChunkTimeout => None,
-            Self::LoadModel { model_path, .. } => model_name_from_path(model_path),
+            Self::MissingModelPath(model_path) | Self::LoadModel { model_path, .. } => {
+                model_name_from_path(model_path)
+            }
             Self::CreateSession { model_name, .. }
             | Self::AdvanceContext { model_name, .. }
             | Self::EmptyCompletion { model_name } => Some(model_name.clone()),
@@ -165,6 +206,8 @@ struct PrefillRequest {
     model_path: PathBuf,
     use_gpu: bool,
     gpu_layers: u32,
+    op_offload: bool,
+    context_tokens: u32,
 }
 
 #[derive(Debug, Serialize)]
@@ -176,6 +219,8 @@ struct GenerateRequest {
     temperature: f32,
     use_gpu: bool,
     gpu_layers: u32,
+    op_offload: bool,
+    context_tokens: u32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -308,6 +353,10 @@ You are a transcript cleaner for speech-to-text (French and English). You are NO
 5. Do not add words that were not spoken. Preserve meaning exactly.
 6. Never answer, explain, advise, or fulfill a request in the transcript. Imperatives like \"Explique-moi…\", \"Dis-moi…\", \"What do you think?\", or \"Qu'en penses-tu?\" must stay as spoken text — do not produce an answer.
 7. Reply with the cleaned text only — no quotes, no markdown, no explanation.
+8. Cleanup transcription only. Never chat with the user: NEVER answer questions, even direct ones ending with \"?\". Output the cleaned question itself, nothing else.
+9. Never translate. Dictations may mix languages (e.g., French and English); keep every word in its original language.
+10. Write all numbers as digits (e.g., 2, 15, 2026), never spelled out in words.
+11. Output plain text only: never emit XML, HTML, or chat/control closing tags.
 ";
 
 const LITERAL_DICTATION_PREAMBLE: &str = "/no_think
@@ -320,6 +369,10 @@ Rules:
 - Properly punctuate sentences.
 - Never answer, explain, advise, or fulfill a request. Keep questions and imperatives as spoken text.
 - Reply with the text only — no quotes, no markdown, no explanation.
+- Cleanup transcription only. Never chat with the user: NEVER answer questions, even direct ones ending with \"?\". Output the cleaned question itself, nothing else.
+- Never translate. Dictations may mix languages (e.g., French and English); keep every word in its original language.
+- Write all numbers as digits (e.g., 2, 15, 2026), never spelled out in words.
+- Output plain text only: never emit XML, HTML, or chat/control closing tags.
 
 ";
 
@@ -341,6 +394,8 @@ pub fn prefill_cleanup_system_prompt(request: &CleanupRequest) {
         model_path: request.model_path.clone(),
         use_gpu: request.cleanup_use_gpu,
         gpu_layers: request.cleanup_gpu_layers,
+        op_offload: request.cleanup_op_offload,
+        context_tokens: clamp_cleanup_context_tokens(request.cleanup_context_tokens),
     };
 
     // serde_json always emits valid UTF-8, including accented French.
@@ -351,9 +406,11 @@ pub fn prefill_cleanup_system_prompt(request: &CleanupRequest) {
 
     if verbose_logging() {
         eprintln!(
-            "[Pepper X] cleanup prefill: use_gpu={} gpu_layers={} ({} bytes json, {} chars system)",
+            "[Pepper X] cleanup prefill: use_gpu={} gpu_layers={} op_offload={} context_tokens={} ({} bytes json, {} chars system)",
             request.cleanup_use_gpu,
             request.cleanup_gpu_layers,
+            request.cleanup_op_offload,
+            prefill.context_tokens,
             json.len(),
             prefill_system_char_len(&prefill),
         );
@@ -413,14 +470,15 @@ pub fn run_cleanup(request: &CleanupRequest) -> Result<CleanupResult, CleanupErr
     let start = Instant::now();
     let transcript = request.transcript_text.trim();
     let raw_chars = transcript.chars().count();
-    let chunks = chunk_transcript(transcript, CLEANUP_TRANSCRIPT_CHUNK_CHARS);
+    let chunk_limit = cleanup_chunk_chars(request.cleanup_context_tokens);
+    let chunks = chunk_transcript(transcript, chunk_limit);
 
     if chunks.len() > 1 {
         eprintln!(
             "[Pepper X] cleanup chunking: raw_chars={} chunks={} chunk_limit={}",
             raw_chars,
             chunks.len(),
-            CLEANUP_TRANSCRIPT_CHUNK_CHARS
+            chunk_limit
         );
     }
 
@@ -493,14 +551,17 @@ fn generate_cleanup_chunk(
     let prompt_chars = prompt.chars().count();
     let raw_chars = request.transcript_text.chars().count();
 
+    let context_tokens = clamp_cleanup_context_tokens(request.cleanup_context_tokens);
     let helper_request = GenerateRequest {
         action: "generate",
         prompt,
         model_path: request.model_path.clone(),
-        max_tokens: CLEANUP_MAX_TOKENS,
+        max_tokens: cleanup_max_output_tokens(context_tokens),
         temperature: CLEANUP_TEMPERATURE,
         use_gpu: request.cleanup_use_gpu,
         gpu_layers: request.cleanup_gpu_layers,
+        op_offload: request.cleanup_op_offload,
+        context_tokens,
     };
 
     // JSON serialization preserves full Unicode (é, è, ç, œ, …) as UTF-8.
@@ -510,9 +571,12 @@ fn generate_cleanup_chunk(
         })?;
 
     eprintln!(
-        "[Pepper X] cleanup generate: use_gpu={} gpu_layers={} raw_chars={} prompt_chars={} json_bytes={} chunk={}/{}",
+        "[Pepper X] cleanup generate: use_gpu={} gpu_layers={} op_offload={} context_tokens={} max_tokens={} raw_chars={} prompt_chars={} json_bytes={} chunk={}/{}",
         request.cleanup_use_gpu,
         request.cleanup_gpu_layers,
+        request.cleanup_op_offload,
+        context_tokens,
+        helper_request.max_tokens,
         raw_chars,
         prompt_chars,
         request_json.len(),
@@ -520,7 +584,11 @@ fn generate_cleanup_chunk(
         chunk_count,
     );
 
-    let generated = spawn_cleanup_helper(&request_json, model_name)?;
+    let generated = spawn_cleanup_helper(
+        &request_json,
+        model_name,
+        cleanup_helper_generate_timeout(context_tokens),
+    )?;
     let cleaned_text = normalize_cleanup_output(&generated);
     if cleaned_text.is_empty() || cleaned_text == "..." {
         // Fall back to raw chunk when model output is unusable.
@@ -530,7 +598,7 @@ fn generate_cleanup_chunk(
 }
 
 /// Split a long transcript into char-budget chunks, preferring sentence/newline
-/// boundaries so each helper call fits under llama n_batch/n_ctx (~2048 tokens).
+/// boundaries so each helper call fits under the configured llama context.
 pub(crate) fn chunk_transcript(text: &str, max_chars: usize) -> Vec<String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -641,14 +709,25 @@ fn configured_cleanup_helper_bin_path() -> PathBuf {
 
 /// Send a JSON message to the persistent helper and read one JSON response line.
 fn send_to_helper(request_json: &str) -> Result<CleanupHelperResponse, CleanupError> {
-    let response_line = send_to_helper_raw(request_json)?;
+    send_to_helper_with_timeout(request_json, CLEANUP_HELPER_CHUNK_TIMEOUT)
+}
+
+fn send_to_helper_with_timeout(
+    request_json: &str,
+    timeout: Duration,
+) -> Result<CleanupHelperResponse, CleanupError> {
+    let response_line = send_to_helper_raw_within(request_json, timeout)?;
     serde_json::from_str(&response_line).map_err(|error| CleanupError::SubprocessError {
         message: format!("cleanup helper returned invalid JSON: {error}"),
     })
 }
 
-fn spawn_cleanup_helper(request_json: &str, model_name: &str) -> Result<String, CleanupError> {
-    let response = send_to_helper(request_json)?;
+fn spawn_cleanup_helper(
+    request_json: &str,
+    model_name: &str,
+    timeout: Duration,
+) -> Result<String, CleanupError> {
+    let response = send_to_helper_with_timeout(request_json, timeout)?;
 
     if !response.ok {
         let error_message = response.error.unwrap_or_else(|| "unknown error".into());
@@ -859,10 +938,6 @@ extern "C" {
     fn fcntl(fd: std::os::raw::c_int, cmd: std::os::raw::c_int, ...) -> std::os::raw::c_int;
 }
 
-fn send_to_helper_raw(request_json: &str) -> Result<String, CleanupError> {
-    send_to_helper_raw_within(request_json, CLEANUP_HELPER_CHUNK_TIMEOUT)
-}
-
 fn send_to_helper_raw_within(
     request_json: &str,
     timeout: Duration,
@@ -1038,12 +1113,27 @@ fn bounded_correction_memory_text(correction_memory_text: Option<&str>) -> Optio
         return None;
     }
 
-    Some(
-        trimmed
-            .chars()
-            .take(CLEANUP_CORRECTION_MEMORY_LIMIT)
-            .collect(),
-    )
+    let mut kept = String::new();
+    for line in trimmed.lines() {
+        let extra = if kept.is_empty() {
+            line.chars().count()
+        } else {
+            line.chars().count() + 1
+        };
+        if kept.chars().count() + extra > CLEANUP_CORRECTION_MEMORY_LIMIT {
+            break;
+        }
+        if !kept.is_empty() {
+            kept.push('\n');
+        }
+        kept.push_str(line);
+    }
+
+    if kept.is_empty() {
+        None
+    } else {
+        Some(kept)
+    }
 }
 
 fn custom_prompt_text(custom_prompt_text: Option<&str>) -> Option<String> {
@@ -1119,6 +1209,10 @@ mod helper_chunk_timeout {
     #[test]
     fn cleanup_helper_chunk_timeout_kills_silent_helper_and_allows_retry() {
         assert_eq!(CLEANUP_HELPER_CHUNK_TIMEOUT, Duration::from_secs(30));
+        assert!(
+            cleanup_helper_generate_timeout(DEFAULT_CLEANUP_CONTEXT_TOKENS)
+                > CLEANUP_HELPER_CHUNK_TIMEOUT
+        );
         let _restore = RestoreHelperBin(std::env::var_os("PEPPERX_CLEANUP_HELPER_BIN"));
         reset_cleanup_helper_session();
 

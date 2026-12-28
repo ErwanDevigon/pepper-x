@@ -6,10 +6,37 @@ use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-const SESSION_CTX: u32 = 2048;
-const BATCH_SIZE: u32 = 2048;
-const OUTPUT_LIMIT: usize = 1024;
+const DEFAULT_CONTEXT_TOKENS: u32 = 2048;
+const MIN_CONTEXT_TOKENS: u32 = 2048;
+const MAX_CONTEXT_TOKENS: u32 = 16384;
+const MIN_OUTPUT_LIMIT: usize = 1024;
+const OUTPUT_BYTES_PER_TOKEN: usize = 8;
 const INFERENCE_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_INFERENCE_TIMEOUT: Duration = Duration::from_secs(90);
+
+fn default_context_tokens() -> u32 {
+    DEFAULT_CONTEXT_TOKENS
+}
+
+fn clamp_context_tokens(value: u32) -> u32 {
+    if value == 0 {
+        DEFAULT_CONTEXT_TOKENS
+    } else {
+        value.clamp(MIN_CONTEXT_TOKENS, MAX_CONTEXT_TOKENS)
+    }
+}
+
+fn output_byte_limit(max_tokens: usize) -> usize {
+    max_tokens
+        .saturating_mul(OUTPUT_BYTES_PER_TOKEN)
+        .max(MIN_OUTPUT_LIMIT)
+}
+
+fn inference_timeout(max_tokens: usize) -> Duration {
+    let extra_secs = (max_tokens.saturating_sub(512) / 32) as u64;
+    let timeout = INFERENCE_TIMEOUT + Duration::from_secs(extra_secs);
+    timeout.min(MAX_INFERENCE_TIMEOUT)
+}
 
 // ---------------------------------------------------------------------------
 // JSON protocol
@@ -25,6 +52,10 @@ enum HelperRequest {
         model_path: PathBuf,
         use_gpu: bool,
         gpu_layers: u32,
+        #[serde(default)]
+        op_offload: bool,
+        #[serde(default = "default_context_tokens")]
+        context_tokens: u32,
     },
     /// Run inference. If a prefill was done with a matching system_prompt, the
     /// KV cache is reused and only the user suffix is decoded.
@@ -35,6 +66,10 @@ enum HelperRequest {
         temperature: f32,
         use_gpu: bool,
         gpu_layers: u32,
+        #[serde(default)]
+        op_offload: bool,
+        #[serde(default = "default_context_tokens")]
+        context_tokens: u32,
     },
 }
 
@@ -91,6 +126,10 @@ struct ModelSlot {
     use_gpu: bool,
     /// Resolved layer count used when loading the model.
     effective_gpu_layers: u32,
+    /// Context flag: copy host-resident weights to the GPU for each op.
+    op_offload: bool,
+    /// llama n_ctx / n_batch for the warm context.
+    context_tokens: u32,
 }
 
 fn canonical_model_path(model_path: &PathBuf) -> PathBuf {
@@ -114,6 +153,8 @@ fn load_model(
     model_path: &PathBuf,
     use_gpu: bool,
     requested_layers: u32,
+    op_offload: bool,
+    context_tokens: u32,
     n_threads: i32,
 ) -> Option<ModelSlot> {
     let gpu_info = get_gpu_info();
@@ -135,6 +176,8 @@ fn load_model(
                 path: canonical_model_path(model_path),
                 use_gpu,
                 effective_gpu_layers: layers,
+                op_offload,
+                context_tokens: clamp_context_tokens(context_tokens),
             })
         }
         Err(e) => {
@@ -194,10 +237,31 @@ fn ensure_model_slot(
     model_path: &PathBuf,
     use_gpu: bool,
     gpu_layers: u32,
+    op_offload: bool,
+    context_tokens: u32,
     n_threads: i32,
 ) -> bool {
-    if let Some(existing) = slot.as_ref() {
+    let context_tokens = clamp_context_tokens(context_tokens);
+    if let Some(existing) = slot.as_mut() {
         if existing.matches_request(model_path, use_gpu, gpu_layers) {
+            if existing.op_offload != op_offload || existing.context_tokens != context_tokens {
+                if existing.op_offload != op_offload {
+                    eprintln!(
+                        "[pepperx-cleanup-helper] op_offload changed (cached={}, requested={op_offload})",
+                        existing.op_offload
+                    );
+                }
+                if existing.context_tokens != context_tokens {
+                    eprintln!(
+                        "[pepperx-cleanup-helper] context_tokens changed (cached={}, requested={context_tokens})",
+                        existing.context_tokens
+                    );
+                }
+                existing.warm_ctx = None;
+                existing.prefill = None;
+                existing.op_offload = op_offload;
+                existing.context_tokens = context_tokens;
+            }
             existing.log_reuse();
             return true;
         }
@@ -218,7 +282,14 @@ fn ensure_model_slot(
     }
 
     drop(slot.take());
-    *slot = load_model(model_path, use_gpu, gpu_layers, n_threads);
+    *slot = load_model(
+        model_path,
+        use_gpu,
+        gpu_layers,
+        op_offload,
+        context_tokens,
+        n_threads,
+    );
     slot.is_some()
 }
 
@@ -263,19 +334,29 @@ fn main() {
             }
         };
 
-        let (request_model_path, use_gpu, gpu_layers) = match &request {
+        let (request_model_path, use_gpu, gpu_layers, op_offload, context_tokens) = match &request {
             HelperRequest::Prefill {
                 model_path,
                 use_gpu,
                 gpu_layers,
+                op_offload,
+                context_tokens,
                 ..
             }
             | HelperRequest::Generate {
                 model_path,
                 use_gpu,
                 gpu_layers,
+                op_offload,
+                context_tokens,
                 ..
-            } => (model_path.clone(), *use_gpu, *gpu_layers),
+            } => (
+                model_path.clone(),
+                *use_gpu,
+                *gpu_layers,
+                *op_offload,
+                *context_tokens,
+            ),
         };
 
         if !ensure_model_slot(
@@ -283,6 +364,8 @@ fn main() {
             &request_model_path,
             use_gpu,
             gpu_layers,
+            op_offload,
+            context_tokens,
             n_threads,
         ) {
             write_response(&HelperResponse::err("model not loaded".into()));
@@ -301,6 +384,8 @@ fn main() {
             request,
             &slot.model,
             n_threads,
+            slot.op_offload,
+            slot.context_tokens,
             &mut slot.prefill,
             &mut slot.warm_ctx,
         );
@@ -318,6 +403,8 @@ fn handle_request(
     request: HelperRequest,
     model: &engine::Model,
     n_threads: i32,
+    op_offload: bool,
+    context_tokens: u32,
     prefill_state: &mut Option<PrefillState>,
     warm_ctx: &mut Option<engine::Context>,
 ) -> HelperResponse {
@@ -327,11 +414,15 @@ fn handle_request(
             model_path: _,
             use_gpu,
             gpu_layers,
+            op_offload: _,
+            context_tokens: _,
         } => handle_prefill(
             model,
             n_threads,
             use_gpu,
             gpu_layers,
+            op_offload,
+            context_tokens,
             &system_prompt,
             prefill_state,
             warm_ctx,
@@ -344,11 +435,15 @@ fn handle_request(
             temperature,
             use_gpu,
             gpu_layers,
+            op_offload: _,
+            context_tokens: _,
         } => handle_generate(
             model,
             n_threads,
             use_gpu,
             gpu_layers,
+            op_offload,
+            context_tokens,
             &prompt,
             max_tokens,
             temperature,
@@ -363,15 +458,22 @@ fn new_context(
     n_threads: i32,
     use_gpu: bool,
     gpu_layers: u32,
+    op_offload: bool,
+    context_tokens: u32,
 ) -> Result<engine::Context, HelperResponse> {
     let layers = resolve_gpu_layers(use_gpu, gpu_layers);
+    let context_tokens = clamp_context_tokens(context_tokens);
     if layers > 0 {
-        eprintln!("[pepperx-cleanup-helper] context using {layers} GPU layers");
+        eprintln!(
+            "[pepperx-cleanup-helper] context using {layers} GPU layers, op_offload={op_offload}, context_tokens={context_tokens}"
+        );
     } else {
-        eprintln!("[pepperx-cleanup-helper] context using CPU only");
+        eprintln!(
+            "[pepperx-cleanup-helper] context using CPU only, context_tokens={context_tokens}"
+        );
     }
     model
-        .new_context(SESSION_CTX, BATCH_SIZE, n_threads)
+        .new_context(context_tokens, context_tokens, n_threads, op_offload)
         .map_err(|e| HelperResponse::err(format!("failed to create context: {e}")))
 }
 
@@ -385,6 +487,8 @@ fn handle_prefill(
     n_threads: i32,
     use_gpu: bool,
     gpu_layers: u32,
+    op_offload: bool,
+    context_tokens: u32,
     system_prompt: &str,
     prefill_state: &mut Option<PrefillState>,
     warm_ctx: &mut Option<engine::Context>,
@@ -396,7 +500,14 @@ fn handle_prefill(
             existing.clear_memory();
             existing
         }
-        None => match new_context(model, n_threads, use_gpu, gpu_layers) {
+        None => match new_context(
+            model,
+            n_threads,
+            use_gpu,
+            gpu_layers,
+            op_offload,
+            context_tokens,
+        ) {
             Ok(c) => c,
             Err(resp) => return resp,
         },
@@ -406,6 +517,12 @@ fn handle_prefill(
         Ok(t) => t,
         Err(e) => return HelperResponse::err(format!("prefill tokenization failed: {e}")),
     };
+    if tokens.len() >= context_tokens as usize {
+        return HelperResponse::err(format!(
+            "prefill prompt is {} tokens, context is {context_tokens}",
+            tokens.len()
+        ));
+    }
 
     let t0 = Instant::now();
     if let Err(e) = ctx.decode(&tokens, 0, true) {
@@ -438,6 +555,8 @@ fn handle_generate(
     n_threads: i32,
     use_gpu: bool,
     gpu_layers: u32,
+    op_offload: bool,
+    context_tokens: u32,
     prompt: &str,
     max_tokens: usize,
     temperature: f32,
@@ -445,11 +564,18 @@ fn handle_generate(
     warm_ctx: &mut Option<engine::Context>,
 ) -> HelperResponse {
     let t0 = Instant::now();
+    let context_tokens = clamp_context_tokens(context_tokens);
 
     let all_tokens = match model.tokenize(prompt) {
         Ok(t) => t,
         Err(e) => return HelperResponse::err(format!("tokenization failed: {e}")),
     };
+    if all_tokens.len() >= context_tokens as usize {
+        return HelperResponse::err(format!(
+            "prompt is {} tokens, context is {context_tokens}",
+            all_tokens.len()
+        ));
+    }
 
     let (mut ctx, n_past) = match (prefill_state.take(), warm_ctx.take()) {
         (Some(ps), Some(wc)) => {
@@ -459,7 +585,14 @@ fn handle_generate(
                 (wc, ps.n_past)
             } else {
                 drop(wc);
-                match new_context(model, n_threads, use_gpu, gpu_layers) {
+                match new_context(
+                    model,
+                    n_threads,
+                    use_gpu,
+                    gpu_layers,
+                    op_offload,
+                    context_tokens,
+                ) {
                     Ok(c) => (c, 0),
                     Err(resp) => return resp,
                 }
@@ -469,7 +602,14 @@ fn handle_generate(
             wc.clear_memory();
             (wc, 0)
         }
-        (_, None) => match new_context(model, n_threads, use_gpu, gpu_layers) {
+        (_, None) => match new_context(
+            model,
+            n_threads,
+            use_gpu,
+            gpu_layers,
+            op_offload,
+            context_tokens,
+        ) {
             Ok(c) => (c, 0),
             Err(resp) => return resp,
         },
@@ -486,14 +626,20 @@ fn handle_generate(
 
     let mut sampler = engine::Sampler::new(temperature);
 
-    let deadline = Instant::now() + INFERENCE_TIMEOUT;
-    let mut generated = String::new();
+    let remaining_tokens = (context_tokens as usize).saturating_sub(all_tokens.len());
+    let max_tokens = max_tokens.min(remaining_tokens);
+    let output_limit = output_byte_limit(max_tokens);
+    let deadline = Instant::now() + inference_timeout(max_tokens);
+    let mut generated_bytes: Vec<u8> = Vec::new();
     let mut n_cur = n_past + suffix_tokens.len() as i32;
     let mut n_generated = 0usize;
     let mut pending: Option<i32> = None;
 
     #[allow(clippy::explicit_counter_loop)]
     for _ in 0..max_tokens {
+        if n_cur as u32 >= context_tokens {
+            break;
+        }
         if let Some(token) = pending {
             if ctx.decode(&[token], n_cur, true).is_err() {
                 break;
@@ -507,20 +653,21 @@ fn handle_generate(
             break;
         }
 
-        let piece = match model.token_to_piece(token) {
+        let piece = match model.token_to_bytes(token) {
             Ok(p) => p,
             Err(_) => break,
         };
-        generated.push_str(&piece);
+        generated_bytes.extend_from_slice(&piece);
+        let generated = engine::decode_utf8_prefix(&generated_bytes);
 
-        if piece.contains("<|im_end|>") || generated.contains("<|im_end|>") {
+        if contains_generation_stop(generated) {
             break;
         }
 
         // Stop on a newline in the answer. Ignore think headers and chat
         // control tags so MiniCPM/Qwen do not return only those markers.
-        let answer = answer_text(&generated);
-        if !answer.is_empty() && (answer.contains('\n') || answer.len() >= OUTPUT_LIMIT) {
+        let answer = answer_text(generated);
+        if !answer.is_empty() && (answer.contains('\n') || answer.len() >= output_limit) {
             break;
         }
         if Instant::now() > deadline {
@@ -541,6 +688,7 @@ fn handle_generate(
     // expensive context creation on the next recording).
     *warm_ctx = Some(ctx);
 
+    let generated = engine::decode_utf8_bytes(&generated_bytes);
     HelperResponse::ok_text(answer_text(&generated))
 }
 
@@ -573,25 +721,45 @@ fn is_thinking_preamble(line: &str) -> bool {
 
 fn is_chat_control_line(line: &str) -> bool {
     let trimmed = line.trim();
-    trimmed.starts_with("<|") && trimmed.ends_with("|>")
+    chat_control_tag_len(trimmed) == Some(trimmed.len())
+}
+
+fn contains_generation_stop(text: &str) -> bool {
+    const STOPS: [&str; 4] = [
+        "<|im_end|>",
+        "<|im_start|>",
+        "</|assistant-output|>",
+        "</assistant-output>",
+    ];
+    STOPS.iter().any(|stop| text.contains(stop))
+}
+
+fn chat_control_tag_len(text: &str) -> Option<usize> {
+    if text.starts_with("</|") || text.starts_with("<|") {
+        return text.find("|>").map(|end| end + 2);
+    }
+    for tag in ["</assistant-output>", "<assistant-output>"] {
+        if text
+            .get(..tag.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(tag))
+        {
+            return Some(tag.len());
+        }
+    }
+    None
 }
 
 fn strip_chat_control_tags(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while !rest.is_empty() {
-        if let Some(start) = rest.find("<|") {
-            out.push_str(&rest[..start]);
-            let after = &rest[start..];
-            if let Some(end) = after.find("|>") {
-                rest = &after[end + 2..];
-                continue;
-            }
-            out.push_str(after);
-            break;
+        if let Some(len) = chat_control_tag_len(rest) {
+            rest = &rest[len..];
+            continue;
         }
-        out.push_str(rest);
-        break;
+        let ch = rest.chars().next().expect("rest is non-empty");
+        out.push(ch);
+        rest = &rest[ch.len_utf8()..];
     }
     out
 }
@@ -620,4 +788,83 @@ fn strip_think_blocks(text: &str) -> String {
         result = format!("{}{}", &result[..open_start], &result[close_end..]);
     }
     result.trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        answer_text, clamp_context_tokens, contains_generation_stop, inference_timeout,
+        output_byte_limit, strip_chat_control_tags, HelperRequest,
+    };
+    use std::time::Duration;
+
+    #[test]
+    fn context_tokens_default_when_the_request_omits_them() {
+        let request: HelperRequest = serde_json::from_str(
+            r#"{"action":"generate","prompt":"hi","model_path":"/tmp/model.gguf","max_tokens":16,"temperature":0.0,"use_gpu":false,"gpu_layers":0}"#,
+        )
+        .expect("legacy generate request");
+        match request {
+            HelperRequest::Generate {
+                context_tokens,
+                op_offload,
+                ..
+            } => {
+                assert_eq!(context_tokens, 2048);
+                assert!(!op_offload);
+            }
+            HelperRequest::Prefill { .. } => panic!("expected generate"),
+        }
+    }
+
+    #[test]
+    fn output_byte_limit_stays_above_the_token_budget() {
+        assert_eq!(clamp_context_tokens(0), 2048);
+        assert_eq!(clamp_context_tokens(4096), 4096);
+        assert_eq!(clamp_context_tokens(20000), 16384);
+        assert_eq!(output_byte_limit(512), 4096);
+        assert_eq!(output_byte_limit(768), 6144);
+        assert!(output_byte_limit(768) > 1024);
+        assert_eq!(inference_timeout(512), Duration::from_secs(15));
+        assert!(inference_timeout(2816) > Duration::from_secs(15));
+        assert!(inference_timeout(2816) <= Duration::from_secs(90));
+    }
+
+    #[test]
+    fn strips_closing_assistant_output_tag() {
+        assert_eq!(
+            answer_text("C'est possible.</|assistant-output|>"),
+            "C'est possible."
+        );
+        assert_eq!(answer_text("Kum.</|assistant-output|>"), "Kum.");
+    }
+
+    #[test]
+    fn strips_assistant_output_variants() {
+        assert_eq!(strip_chat_control_tags("Oui.</assistant-output>"), "Oui.");
+        assert_eq!(
+            strip_chat_control_tags("<|assistant-output|>Bonjour."),
+            "Bonjour."
+        );
+        assert_eq!(strip_chat_control_tags("Texte.<|im_end|>"), "Texte.");
+    }
+
+    #[test]
+    fn keeps_plain_angle_brackets() {
+        assert_eq!(strip_chat_control_tags("a < b et c > d"), "a < b et c > d");
+        assert_eq!(
+            strip_chat_control_tags("voir </think> plus tard"),
+            "voir </think> plus tard"
+        );
+    }
+
+    #[test]
+    fn stops_on_closing_chat_tags() {
+        assert!(contains_generation_stop(
+            "C'est possible.</|assistant-output|>"
+        ));
+        assert!(contains_generation_stop("Oui.</assistant-output>"));
+        assert!(contains_generation_stop("fin<|im_end|>"));
+        assert!(!contains_generation_stop("C'est possible."));
+    }
 }

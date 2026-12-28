@@ -1,21 +1,101 @@
 #include "llama.h"
 
+#include <pthread.h>
+#include <stdio.h>
 #include <string.h>
 
-static void pepperx_noop_log(enum ggml_log_level level, const char * text, void * user) {
-    (void) level;
-    (void) text;
+#define PEPPERX_LOG_CAP 4096
+
+static pthread_mutex_t pepperx_log_mu = PTHREAD_MUTEX_INITIALIZER;
+static char pepperx_log_buf[PEPPERX_LOG_CAP];
+static size_t pepperx_log_len = 0;
+static enum ggml_log_level pepperx_log_last_level = GGML_LOG_LEVEL_NONE;
+
+static int pepperx_log_wanted(enum ggml_log_level level) {
+    if (level == GGML_LOG_LEVEL_ERROR || level == GGML_LOG_LEVEL_WARN) {
+        pepperx_log_last_level = level;
+        return 1;
+    }
+    if (level == GGML_LOG_LEVEL_CONT &&
+        (pepperx_log_last_level == GGML_LOG_LEVEL_ERROR ||
+         pepperx_log_last_level == GGML_LOG_LEVEL_WARN)) {
+        return 1;
+    }
+    if (level != GGML_LOG_LEVEL_CONT) {
+        pepperx_log_last_level = level;
+    }
+    return 0;
+}
+
+static void pepperx_log_append(const char * text) {
+    size_t n = strlen(text);
+    if (n == 0) {
+        return;
+    }
+    if (n >= PEPPERX_LOG_CAP) {
+        text += n - (PEPPERX_LOG_CAP - 1);
+        n = PEPPERX_LOG_CAP - 1;
+        pepperx_log_len = 0;
+    } else if (pepperx_log_len + n >= PEPPERX_LOG_CAP) {
+        size_t drop = pepperx_log_len + n - (PEPPERX_LOG_CAP - 1);
+        memmove(pepperx_log_buf, pepperx_log_buf + drop, pepperx_log_len - drop);
+        pepperx_log_len -= drop;
+    }
+    memcpy(pepperx_log_buf + pepperx_log_len, text, n);
+    pepperx_log_len += n;
+    pepperx_log_buf[pepperx_log_len] = '\0';
+}
+
+static void pepperx_stderr_log(enum ggml_log_level level, const char * text, void * user) {
     (void) user;
+    if (text == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&pepperx_log_mu);
+    if (!pepperx_log_wanted(level)) {
+        pthread_mutex_unlock(&pepperx_log_mu);
+        return;
+    }
+    fputs(text, stderr);
+    fflush(stderr);
+    pepperx_log_append(text);
+    pthread_mutex_unlock(&pepperx_log_mu);
+}
+
+void pepperx_clear_log(void) {
+    pthread_mutex_lock(&pepperx_log_mu);
+    pepperx_log_len = 0;
+    pepperx_log_buf[0] = '\0';
+    pepperx_log_last_level = GGML_LOG_LEVEL_NONE;
+    pthread_mutex_unlock(&pepperx_log_mu);
+}
+
+int32_t pepperx_copy_last_log(char * buf, int32_t cap) {
+    int32_t n;
+
+    if (buf == NULL || cap <= 0) {
+        return 0;
+    }
+    pthread_mutex_lock(&pepperx_log_mu);
+    n = (int32_t) pepperx_log_len;
+    if (n >= cap) {
+        n = cap - 1;
+    }
+    memcpy(buf, pepperx_log_buf, (size_t) n);
+    buf[n] = '\0';
+    pthread_mutex_unlock(&pepperx_log_mu);
+    return n;
 }
 
 void pepperx_backend_init(void) {
-    llama_log_set(pepperx_noop_log, NULL);
+    llama_log_set(pepperx_stderr_log, NULL);
     llama_backend_init();
 }
 
 struct llama_model * pepperx_load(const char * path, int32_t n_gpu_layers) {
     struct llama_model_params params = llama_model_default_params();
     params.n_gpu_layers = n_gpu_layers;
+    pepperx_clear_log();
     return llama_model_load_from_file(path, params);
 }
 
@@ -23,7 +103,8 @@ struct llama_context * pepperx_context(
     struct llama_model * model,
     uint32_t n_ctx,
     uint32_t n_batch,
-    int32_t n_threads
+    int32_t n_threads,
+    bool op_offload
 ) {
     struct llama_context_params params = llama_context_default_params();
     params.n_ctx = n_ctx;
@@ -31,6 +112,10 @@ struct llama_context * pepperx_context(
     params.n_ubatch = n_batch;
     params.n_threads = n_threads;
     params.n_threads_batch = n_threads;
+    // When false, host-resident layers stay on the CPU. When true, llama.cpp
+    // may copy those weights to the GPU for each operation.
+    params.op_offload = op_offload;
+    pepperx_clear_log();
     return llama_init_from_model(model, params);
 }
 

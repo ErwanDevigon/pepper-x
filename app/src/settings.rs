@@ -39,6 +39,14 @@ fn default_cleanup_gpu_layers() -> u32 {
     0
 }
 
+fn default_cleanup_op_offload() -> bool {
+    false
+}
+
+fn default_cleanup_context_tokens() -> u32 {
+    pepperx_cleanup::DEFAULT_CLEANUP_CONTEXT_TOKENS
+}
+
 fn default_hold_trigger_keys() -> String {
     "56,100,125,126".into()
 }
@@ -145,6 +153,10 @@ pub struct AppSettings {
     pub cleanup_use_gpu: bool,
     #[serde(default = "default_cleanup_gpu_layers")]
     pub cleanup_gpu_layers: u32,
+    #[serde(default = "default_cleanup_op_offload")]
+    pub cleanup_op_offload: bool,
+    #[serde(default = "default_cleanup_context_tokens")]
+    pub cleanup_context_tokens: u32,
     /// Legacy field — migrated to `hold_trigger_keys` on load.
     #[serde(default, skip_serializing)]
     pub(crate) preferred_trigger_keys: Option<String>,
@@ -192,6 +204,8 @@ impl Default for AppSettings {
             asr_use_gpu: false,
             cleanup_use_gpu: true,
             cleanup_gpu_layers: 0,
+            cleanup_op_offload: false,
+            cleanup_context_tokens: default_cleanup_context_tokens(),
             preferred_trigger_keys: None,
         }
     }
@@ -227,6 +241,8 @@ impl AppSettings {
         if let Ok(launch_at_login) = current_launch_at_login_state() {
             settings.launch_at_login = launch_at_login;
         }
+        settings.cleanup_context_tokens =
+            pepperx_cleanup::clamp_cleanup_context_tokens(settings.cleanup_context_tokens);
         Ok(settings)
     }
 
@@ -557,7 +573,9 @@ mod tests {
                 "enable_post_paste_learning": true,
                 "asr_use_gpu": false,
                 "cleanup_use_gpu": true,
-                "cleanup_gpu_layers": 0
+                "cleanup_gpu_layers": 0,
+                "cleanup_op_offload": false,
+                "cleanup_context_tokens": 4096
             })
         );
         assert_eq!(restored.preferred_asr_model, settings.preferred_asr_model);
@@ -613,7 +631,9 @@ mod tests {
                 "enable_post_paste_learning": true,
                 "asr_use_gpu": false,
                 "cleanup_use_gpu": true,
-                "cleanup_gpu_layers": 0
+                "cleanup_gpu_layers": 0,
+                "cleanup_op_offload": false,
+                "cleanup_context_tokens": 4096
             })
         );
     }
@@ -652,7 +672,9 @@ mod tests {
                 "enable_post_paste_learning": true,
                 "asr_use_gpu": false,
                 "cleanup_use_gpu": true,
-                "cleanup_gpu_layers": 0
+                "cleanup_gpu_layers": 0,
+                "cleanup_op_offload": false,
+                "cleanup_context_tokens": 4096
             })
         );
         assert!(restored.launch_at_login);
@@ -1056,6 +1078,34 @@ mod tests {
         let loaded: AppSettings = serde_json::from_str(&json).unwrap();
         assert_eq!(settings.cleanup_use_gpu, loaded.cleanup_use_gpu);
         assert_eq!(settings.cleanup_gpu_layers, loaded.cleanup_gpu_layers);
+        assert_eq!(settings.cleanup_op_offload, loaded.cleanup_op_offload);
+        assert_eq!(
+            settings.cleanup_context_tokens,
+            loaded.cleanup_context_tokens
+        );
+        assert_eq!(settings.cleanup_context_tokens, 4096);
+    }
+
+    #[test]
+    fn settings_default_cleanup_context_when_the_key_is_absent() {
+        let loaded: AppSettings = serde_json::from_str(
+            r#"{
+                "launch_at_login": false,
+                "enable_gnome_extension_integration": true,
+                "preferred_recording_trigger_mode": "modifier-only",
+                "preferred_microphone": null,
+                "cleanup_enabled": true,
+                "preferred_asr_model": "nemo-parakeet-tdt-0.6b-v3-int8",
+                "preferred_cleanup_model": "qwen3.5-2b-q4_k_m.gguf",
+                "cleanup_prompt_profile": "ordinary-dictation",
+                "cleanup_custom_prompt": ""
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            loaded.cleanup_context_tokens,
+            pepperx_cleanup::DEFAULT_CLEANUP_CONTEXT_TOKENS
+        );
     }
 
     #[test]

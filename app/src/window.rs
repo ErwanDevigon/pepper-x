@@ -60,6 +60,7 @@ pub struct MainWindow {
     rerun_cleanup: Option<RerunCleanupFn>,
     play_audio: Option<Rc<dyn Fn(PathBuf)>>,
     live_status: Rc<RefCell<LiveStatus>>,
+    overlay_dismiss: Rc<RefCell<Option<Rc<dyn Fn()>>>>,
     state: Rc<RefCell<Option<WindowState>>>,
     shared_trigger_config: Option<SharedTriggerConfig>,
 }
@@ -141,6 +142,7 @@ impl MainWindow {
             rerun_cleanup: None,
             play_audio: None,
             live_status: Rc::new(RefCell::new(LiveStatus::ready())),
+            overlay_dismiss: Rc::new(RefCell::new(None)),
             state: Rc::new(RefCell::new(None)),
             shared_trigger_config: None,
         }
@@ -174,6 +176,14 @@ impl MainWindow {
 
     pub fn set_shared_trigger_config(&mut self, config: SharedTriggerConfig) {
         self.shared_trigger_config = Some(config);
+    }
+
+    pub fn set_overlay_dismiss_handler(&self, handler: impl Fn() + 'static) {
+        let handler = Rc::new(handler);
+        *self.overlay_dismiss.borrow_mut() = Some(handler.clone());
+        if let Some(state) = self.state.borrow().as_ref() {
+            state.overlay_view.set_dismiss_handler(move || handler());
+        }
     }
 
     #[cfg(test)]
@@ -225,6 +235,10 @@ impl MainWindow {
         let snapshot = self.current_content_snapshot();
         let overlay_view = OverlayView::new();
         overlay_view.set_live_status(&self.live_status.borrow());
+        if let Some(handler) = self.overlay_dismiss.borrow().as_ref() {
+            let handler = handler.clone();
+            overlay_view.set_dismiss_handler(move || handler());
+        }
 
         // Build the history browser widget to embed in the SettingsView sidebar.
         let history_widget = build_history_browser(
@@ -690,6 +704,8 @@ mod app_shell {
             asr_use_gpu: true,
             cleanup_use_gpu: false,
             cleanup_gpu_layers: 0,
+            cleanup_op_offload: false,
+            cleanup_context_tokens: 4096,
             preferred_asr_model: "nemo-parakeet-tdt-0.6b-v3-int8".into(),
             preferred_cleanup_model: "qwen3.5-2b-q4_k_m.gguf".into(),
             preferred_asr_language: "fr-FR".into(),
@@ -744,6 +760,8 @@ mod app_shell {
             asr_use_gpu: true,
             cleanup_use_gpu: false,
             cleanup_gpu_layers: 0,
+            cleanup_op_offload: false,
+            cleanup_context_tokens: 4096,
             preferred_asr_model: "nemo-parakeet-tdt-0.6b-v3-int8".into(),
             preferred_cleanup_model: "qwen3.5-2b-q4_k_m.gguf".into(),
             preferred_asr_language: "en-US".into(),
@@ -792,6 +810,8 @@ mod app_shell {
             asr_use_gpu: true,
             cleanup_use_gpu: false,
             cleanup_gpu_layers: 0,
+            cleanup_op_offload: false,
+            cleanup_context_tokens: 4096,
             preferred_asr_model: "nemo-parakeet-tdt-0.6b-v3-int8".into(),
             preferred_cleanup_model: "qwen3.5-2b-q4_k_m.gguf".into(),
             preferred_asr_language: "fr-FR".into(),
@@ -968,6 +988,24 @@ mod app_shell {
                 visible: false,
                 ..
             }) if title == "GPU layers"
+        ));
+        assert!(matches!(
+            &scaffold.sections[3].controls[6],
+            SettingsControl::Switch(SettingsSwitchControl {
+                title,
+                active: false,
+                ..
+            }) if title == "Op offload"
+        ));
+        assert!(matches!(
+            &scaffold.sections[3].controls[7],
+            SettingsControl::Slider(SettingsSliderControl {
+                title,
+                value: 4096,
+                visible: true,
+                enabled: true,
+                ..
+            }) if title == "Context size"
         ));
 
         // History page (content injected at runtime, scaffold has no controls)

@@ -111,6 +111,10 @@ pub struct SettingsView {
     cleanup_use_gpu_switch: gtk::Switch,
     cleanup_gpu_layers_row: adw::ActionRow,
     cleanup_gpu_layers_spin: gtk::SpinButton,
+    cleanup_op_offload_row: adw::ActionRow,
+    cleanup_op_offload_switch: gtk::Switch,
+    cleanup_context_row: adw::ActionRow,
+    cleanup_context_spin: gtk::SpinButton,
     cleanup_model_dropdown: gtk::DropDown,
     cleanup_model_ids: Vec<String>,
     prompt_profile_dropdown: gtk::DropDown,
@@ -296,6 +300,35 @@ impl SettingsView {
             .visible(false)
             .build();
         cleanup_gpu_layers_row.add_suffix(&cleanup_gpu_layers_spin);
+
+        let cleanup_op_offload_switch = gtk::Switch::builder().valign(Align::Center).build();
+        let cleanup_op_offload_row = adw::ActionRow::builder()
+            .title("Op offload")
+            .subtitle("Copy RAM-resident cleanup layers to the GPU for each operation")
+            .activatable_widget(&cleanup_op_offload_switch)
+            .visible(false)
+            .build();
+        cleanup_op_offload_row.add_suffix(&cleanup_op_offload_switch);
+
+        let cleanup_context_adjustment = gtk::Adjustment::new(
+            pepperx_cleanup::DEFAULT_CLEANUP_CONTEXT_TOKENS as f64,
+            pepperx_cleanup::MIN_CLEANUP_CONTEXT_TOKENS as f64,
+            pepperx_cleanup::MAX_CLEANUP_CONTEXT_TOKENS as f64,
+            512.0,
+            1024.0,
+            0.0,
+        );
+        let cleanup_context_spin = gtk::SpinButton::builder()
+            .adjustment(&cleanup_context_adjustment)
+            .valign(Align::Center)
+            .numeric(true)
+            .build();
+        let cleanup_context_row = adw::ActionRow::builder()
+            .title("Context size")
+            .subtitle("Tokens for one cleanup pass. Larger values keep long dictations intact and use more memory")
+            .activatable_widget(&cleanup_context_spin)
+            .build();
+        cleanup_context_row.add_suffix(&cleanup_context_spin);
 
         let window_context_switch = gtk::Switch::builder().valign(Align::Center).build();
         let window_context_row = adw::ActionRow::builder()
@@ -545,6 +578,8 @@ impl SettingsView {
         models_list.append(&list_box_row(&cleanup_model_row));
         models_list.append(&list_box_row(&cleanup_use_gpu_row));
         models_list.append(&list_box_row(&cleanup_gpu_layers_row));
+        models_list.append(&list_box_row(&cleanup_op_offload_row));
+        models_list.append(&list_box_row(&cleanup_context_row));
         models_page.append(&models_list);
 
         // -- Model readiness status --
@@ -743,6 +778,10 @@ impl SettingsView {
             cleanup_use_gpu_switch,
             cleanup_gpu_layers_row,
             cleanup_gpu_layers_spin,
+            cleanup_op_offload_row,
+            cleanup_op_offload_switch,
+            cleanup_context_row,
+            cleanup_context_spin,
             cleanup_model_dropdown,
             cleanup_model_ids: cleanup_model_ids.iter().map(|s| s.to_string()).collect(),
             prompt_profile_dropdown,
@@ -798,12 +837,23 @@ impl SettingsView {
             .set_active(surface_state.cleanup_use_gpu);
         self.cleanup_gpu_layers_spin
             .set_value(surface_state.cleanup_gpu_layers as f64);
+        self.cleanup_op_offload_switch
+            .set_active(surface_state.cleanup_op_offload);
+        self.cleanup_context_spin
+            .set_value(surface_state.cleanup_context_tokens as f64);
         update_cleanup_gpu_controls(
             surface_state.cleanup_enabled,
             surface_state.cleanup_use_gpu,
             &self.cleanup_use_gpu_switch,
             &self.cleanup_gpu_layers_row,
             &self.cleanup_gpu_layers_spin,
+            &self.cleanup_op_offload_row,
+            &self.cleanup_op_offload_switch,
+        );
+        update_cleanup_context_controls(
+            surface_state.cleanup_enabled,
+            &self.cleanup_context_row,
+            &self.cleanup_context_spin,
         );
         self.launch_at_login_switch
             .set_active(surface_state.launch_at_login);
@@ -878,6 +928,10 @@ impl SettingsView {
         let cleanup_use_gpu_switch = self.cleanup_use_gpu_switch.clone();
         let cleanup_gpu_layers_row = self.cleanup_gpu_layers_row.clone();
         let cleanup_gpu_layers_spin = self.cleanup_gpu_layers_spin.clone();
+        let cleanup_op_offload_row = self.cleanup_op_offload_row.clone();
+        let cleanup_op_offload_switch = self.cleanup_op_offload_switch.clone();
+        let cleanup_context_row = self.cleanup_context_row.clone();
+        let cleanup_context_spin = self.cleanup_context_spin.clone();
         let cleanup_model_ids = self.cleanup_model_ids.clone();
         let prompt_profile_dropdown = self.prompt_profile_dropdown.clone();
         let custom_prompt_buffer = self.custom_prompt_buffer.clone();
@@ -952,6 +1006,10 @@ impl SettingsView {
             let cleanup_use_gpu_switch = cleanup_use_gpu_switch.clone();
             let cleanup_gpu_layers_row = cleanup_gpu_layers_row.clone();
             let cleanup_gpu_layers_spin = cleanup_gpu_layers_spin.clone();
+            let cleanup_op_offload_row = cleanup_op_offload_row.clone();
+            let cleanup_op_offload_switch = cleanup_op_offload_switch.clone();
+            let cleanup_context_row = cleanup_context_row.clone();
+            let cleanup_context_spin = cleanup_context_spin.clone();
             let prompt_profile_dropdown = prompt_profile_dropdown.clone();
             let custom_prompt_buffer = custom_prompt_buffer.clone();
             let custom_prompt_view = custom_prompt_view.clone();
@@ -975,6 +1033,13 @@ impl SettingsView {
                     &cleanup_use_gpu_switch,
                     &cleanup_gpu_layers_row,
                     &cleanup_gpu_layers_spin,
+                    &cleanup_op_offload_row,
+                    &cleanup_op_offload_switch,
+                );
+                update_cleanup_context_controls(
+                    cleanup_enabled,
+                    &cleanup_context_row,
+                    &cleanup_context_spin,
                 );
                 if let Err(error) = save_settings_change(move |settings| {
                     settings.cleanup_enabled = cleanup_enabled;
@@ -1030,6 +1095,8 @@ impl SettingsView {
             let cleanup_use_gpu_switch = cleanup_use_gpu_switch.clone();
             let cleanup_gpu_layers_row = cleanup_gpu_layers_row.clone();
             let cleanup_gpu_layers_spin = cleanup_gpu_layers_spin.clone();
+            let cleanup_op_offload_row = cleanup_op_offload_row.clone();
+            let cleanup_op_offload_switch = cleanup_op_offload_switch.clone();
             let feedback_label = self.feedback_label.clone();
             move |switch| {
                 if updating_settings.get() {
@@ -1043,6 +1110,8 @@ impl SettingsView {
                     &cleanup_use_gpu_switch,
                     &cleanup_gpu_layers_row,
                     &cleanup_gpu_layers_spin,
+                    &cleanup_op_offload_row,
+                    &cleanup_op_offload_switch,
                 );
                 if let Err(error) = save_settings_change(move |settings| {
                     settings.cleanup_use_gpu = cleanup_use_gpu;
@@ -1067,6 +1136,49 @@ impl SettingsView {
                 let cleanup_gpu_layers = spin.value().max(0.0) as u32;
                 if let Err(error) = save_settings_change(move |settings| {
                     settings.cleanup_gpu_layers = cleanup_gpu_layers;
+                }) {
+                    feedback_label.set_label(&format!("Failed to save settings: {error}"));
+                    feedback_label.set_visible(true);
+                } else {
+                    feedback_label.set_label("Saved settings");
+                    feedback_label.set_visible(true);
+                }
+            }
+        });
+
+        self.cleanup_op_offload_switch.connect_active_notify({
+            let updating_settings = self.updating_settings.clone();
+            let feedback_label = self.feedback_label.clone();
+            move |switch| {
+                if updating_settings.get() {
+                    return;
+                }
+
+                let cleanup_op_offload = switch.is_active();
+                if let Err(error) = save_settings_change(move |settings| {
+                    settings.cleanup_op_offload = cleanup_op_offload;
+                }) {
+                    feedback_label.set_label(&format!("Failed to save settings: {error}"));
+                    feedback_label.set_visible(true);
+                } else {
+                    feedback_label.set_label("Saved settings");
+                    feedback_label.set_visible(true);
+                }
+            }
+        });
+
+        self.cleanup_context_spin.connect_value_changed({
+            let updating_settings = self.updating_settings.clone();
+            let feedback_label = self.feedback_label.clone();
+            move |spin| {
+                if updating_settings.get() {
+                    return;
+                }
+
+                let cleanup_context_tokens =
+                    pepperx_cleanup::clamp_cleanup_context_tokens(spin.value().max(0.0) as u32);
+                if let Err(error) = save_settings_change(move |settings| {
+                    settings.cleanup_context_tokens = cleanup_context_tokens;
                 }) {
                     feedback_label.set_label(&format!("Failed to save settings: {error}"));
                     feedback_label.set_visible(true);
@@ -1689,6 +1801,20 @@ pub fn settings_form_sections(surface_state: &SettingsSurfaceState) -> Vec<Setti
                     enabled: surface_state.cleanup_enabled && surface_state.cleanup_use_gpu,
                     visible: surface_state.cleanup_use_gpu,
                 }),
+                SettingsControl::Switch(SettingsSwitchControl {
+                    title: "Op offload".into(),
+                    subtitle: "Copy RAM-resident cleanup layers to the GPU for each operation"
+                        .into(),
+                    active: surface_state.cleanup_op_offload,
+                }),
+                SettingsControl::Slider(SettingsSliderControl {
+                    title: "Context size".into(),
+                    subtitle: "Tokens for one cleanup pass. Larger values keep long dictations intact and use more memory"
+                        .into(),
+                    value: surface_state.cleanup_context_tokens,
+                    enabled: surface_state.cleanup_enabled,
+                    visible: surface_state.cleanup_enabled,
+                }),
             ],
         },
         SettingsFormSection {
@@ -1940,11 +2066,24 @@ fn update_cleanup_gpu_controls(
     cleanup_use_gpu_switch: &gtk::Switch,
     cleanup_gpu_layers_row: &adw::ActionRow,
     cleanup_gpu_layers_spin: &gtk::SpinButton,
+    cleanup_op_offload_row: &adw::ActionRow,
+    cleanup_op_offload_switch: &gtk::Switch,
 ) {
     cleanup_use_gpu_switch.set_sensitive(cleanup_enabled);
     let show_layers = cleanup_enabled && cleanup_use_gpu;
     cleanup_gpu_layers_row.set_visible(show_layers);
     cleanup_gpu_layers_spin.set_sensitive(show_layers);
+    cleanup_op_offload_row.set_visible(show_layers);
+    cleanup_op_offload_switch.set_sensitive(show_layers);
+}
+
+fn update_cleanup_context_controls(
+    cleanup_enabled: bool,
+    cleanup_context_row: &adw::ActionRow,
+    cleanup_context_spin: &gtk::SpinButton,
+) {
+    cleanup_context_row.set_visible(cleanup_enabled);
+    cleanup_context_spin.set_sensitive(cleanup_enabled);
 }
 
 fn save_settings_change(change: impl FnOnce(&mut AppSettings)) -> std::io::Result<()> {

@@ -26,8 +26,13 @@ use pepperx_session::TriggerSource;
 use crate::history_store::{ArchiveWriteRequest, HistoryStore, RunRuntimeMetadata};
 use crate::settings::{corrections_store_path, AppSettings};
 
-pub(crate) fn cleanup_gpu_from_settings(settings: &AppSettings) -> (bool, u32) {
-    (settings.cleanup_use_gpu, settings.cleanup_gpu_layers)
+pub(crate) fn cleanup_gpu_from_settings(settings: &AppSettings) -> (bool, u32, bool, u32) {
+    (
+        settings.cleanup_use_gpu,
+        settings.cleanup_gpu_layers,
+        settings.cleanup_op_offload,
+        pepperx_cleanup::clamp_cleanup_context_tokens(settings.cleanup_context_tokens),
+    )
 }
 use crate::transcript_log::{
     nonempty_env_path, state_root, CleanupDiagnostics, DiarizationSummary, InsertionDiagnostics,
@@ -50,16 +55,10 @@ const UINPUT_HELPER_STARTUP_TIMEOUT: Duration = Duration::from_millis(500);
 const UINPUT_HELPER_STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const DISABLE_CONTEXT_CAPTURE_ENV: &str = "PEPPERX_DISABLE_CONTEXT_CAPTURE";
 const CLIPBOARD_FALLBACK_MESSAGE: &str = "Copied to clipboard. Press Ctrl+V to paste.";
-const CLEANUP_FALLBACK_NOTICE: &str =
-    "Cleanup temporarily unavailable. Raw transcript was inserted.";
 #[cfg(not(test))]
 const CLIPBOARD_FALLBACK_VISIBILITY: Duration = Duration::from_secs(3);
 #[cfg(test)]
 const CLIPBOARD_FALLBACK_VISIBILITY: Duration = Duration::from_millis(10);
-#[cfg(not(test))]
-const CLEANUP_FALLBACK_NOTICE_VISIBILITY: Duration = Duration::from_secs(4);
-#[cfg(test)]
-const CLEANUP_FALLBACK_NOTICE_VISIBILITY: Duration = Duration::from_millis(10);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct UinputInsertRequest {
@@ -370,7 +369,8 @@ fn transcribe_recorded_wav_to_log_with_live_status(
     let insert_elapsed = std::cell::Cell::new(Duration::ZERO);
 
     let settings = AppSettings::load_or_default();
-    let (cleanup_use_gpu, cleanup_gpu_layers) = cleanup_gpu_from_settings(&settings);
+    let (cleanup_use_gpu, cleanup_gpu_layers, cleanup_op_offload, cleanup_context_tokens) =
+        cleanup_gpu_from_settings(&settings);
 
     // Speaker filtering: when enabled, run energy-based filtering before
     // transcription so that only the target speaker's audio reaches the ASR.
@@ -442,7 +442,7 @@ fn transcribe_recorded_wav_to_log_with_live_status(
                 }
                 let t = Instant::now();
                 let model_path = configured_cleanup_model_path_with(&settings, &cache_root)?;
-                let correction_memory_text = load_correction_store().prompt_memory_text();
+                let correction_memory_text = correction_memory_text_for(transcript_text);
                 let result = safe_run_cleanup(&CleanupRequest {
                     transcript_text: transcript_text.into(),
                     model_path,
@@ -453,6 +453,8 @@ fn transcribe_recorded_wav_to_log_with_live_status(
                     custom_prompt_text: custom_prompt_text.clone(),
                     cleanup_use_gpu,
                     cleanup_gpu_layers,
+                    cleanup_op_offload,
+                    cleanup_context_tokens,
                 });
                 cleanup_elapsed.set(t.elapsed());
                 result
@@ -551,7 +553,8 @@ pub fn transcribe_wav_and_cleanup_to_log(
         return transcribe_wav_to_log(wav_path);
     }
 
-    let (cleanup_use_gpu, cleanup_gpu_layers) = cleanup_gpu_from_settings(&settings);
+    let (cleanup_use_gpu, cleanup_gpu_layers, cleanup_op_offload, cleanup_context_tokens) =
+        cleanup_gpu_from_settings(&settings);
     let prompt_profile = settings.cleanup_prompt_profile.clone();
     let custom_prompt_text = settings.effective_cleanup_custom_prompt();
     let cache_root = default_cache_root();
@@ -563,7 +566,7 @@ pub fn transcribe_wav_and_cleanup_to_log(
         supporting_context.clone(),
         move |transcript_text| {
             let model_path = configured_cleanup_model_path_with(&settings, &cache_root)?;
-            let correction_memory_text = load_correction_store().prompt_memory_text();
+            let correction_memory_text = correction_memory_text_for(transcript_text);
             safe_run_cleanup(&CleanupRequest {
                 transcript_text: transcript_text.into(),
                 model_path,
@@ -574,6 +577,8 @@ pub fn transcribe_wav_and_cleanup_to_log(
                 custom_prompt_text: custom_prompt_text.clone(),
                 cleanup_use_gpu,
                 cleanup_gpu_layers,
+                cleanup_op_offload,
+                cleanup_context_tokens,
             })
         },
     )
@@ -969,7 +974,8 @@ where
         .load_run(&request.run_id)?
         .ok_or_else(|| TranscriptionRunError::ArchivedRunNotFound(request.run_id.clone()))?;
     let settings = AppSettings::load_or_default();
-    let (cleanup_use_gpu, cleanup_gpu_layers) = cleanup_gpu_from_settings(&settings);
+    let (cleanup_use_gpu, cleanup_gpu_layers, cleanup_op_offload, cleanup_context_tokens) =
+        cleanup_gpu_from_settings(&settings);
 
     let transcript_text = original_run.entry.transcript_text.clone();
     let cleanup_model_id = request
@@ -1008,11 +1014,13 @@ where
         model_path: PathBuf::new(),
         supporting_context_text: original_run.supporting_context_text.clone(),
         ocr_text: original_run.ocr_text.clone(),
-        correction_memory_text: load_correction_store().prompt_memory_text(),
+        correction_memory_text: correction_memory_text_for(&transcript_text),
         prompt_profile: prompt_profile.clone(),
         custom_prompt_text,
         cleanup_use_gpu,
         cleanup_gpu_layers,
+        cleanup_op_offload,
+        cleanup_context_tokens,
     };
     record_cleanup(&mut entry, &supporting_context, |_transcript_text| {
         cleanup(&cleanup_model_id, cleanup_request)
@@ -1045,7 +1053,8 @@ where
         .load_run(&request.run_id)?
         .ok_or_else(|| TranscriptionRunError::ArchivedRunNotFound(request.run_id.clone()))?;
     let settings = AppSettings::load_or_default();
-    let (cleanup_use_gpu, cleanup_gpu_layers) = cleanup_gpu_from_settings(&settings);
+    let (cleanup_use_gpu, cleanup_gpu_layers, cleanup_op_offload, cleanup_context_tokens) =
+        cleanup_gpu_from_settings(&settings);
     let archived_source_wav_path =
         original_run
             .archived_source_wav_path
@@ -1100,13 +1109,15 @@ where
             model_path: PathBuf::new(),
             supporting_context_text: original_run.supporting_context_text.clone(),
             ocr_text: original_run.ocr_text.clone(),
-            correction_memory_text: load_correction_store().prompt_memory_text(),
+            correction_memory_text: correction_memory_text_for(&entry.transcript_text),
             prompt_profile: prompt_profile
                 .clone()
                 .unwrap_or_else(|| settings.cleanup_prompt_profile.clone()),
             custom_prompt_text: settings.effective_cleanup_custom_prompt(),
             cleanup_use_gpu,
             cleanup_gpu_layers,
+            cleanup_op_offload,
+            cleanup_context_tokens,
         };
         record_cleanup(&mut entry, &supporting_context, |transcript_text| {
             let request = CleanupRequest {
@@ -1144,7 +1155,8 @@ where
         .load_run(&request.run_id)?
         .ok_or_else(|| TranscriptionRunError::ArchivedRunNotFound(request.run_id.clone()))?;
     let settings = AppSettings::load_or_default();
-    let (cleanup_use_gpu, cleanup_gpu_layers) = cleanup_gpu_from_settings(&settings);
+    let (cleanup_use_gpu, cleanup_gpu_layers, cleanup_op_offload, cleanup_context_tokens) =
+        cleanup_gpu_from_settings(&settings);
     let archived_source_wav_path =
         original_run
             .archived_source_wav_path
@@ -1199,12 +1211,14 @@ where
             model_path: PathBuf::new(),
             supporting_context_text: original_run.supporting_context_text.clone(),
             ocr_text: original_run.ocr_text.clone(),
-            correction_memory_text: load_correction_store().prompt_memory_text(),
+            correction_memory_text: correction_memory_text_for(&entry.transcript_text),
             prompt_profile: prompt_profile
                 .unwrap_or_else(|| settings.cleanup_prompt_profile.clone()),
             custom_prompt_text: settings.effective_cleanup_custom_prompt(),
             cleanup_use_gpu,
             cleanup_gpu_layers,
+            cleanup_op_offload,
+            cleanup_context_tokens,
         };
         record_cleanup(&mut entry, &supporting_context, |transcript_text| {
             let request = CleanupRequest {
@@ -1231,7 +1245,8 @@ where
         .load_run(&request.run_id)?
         .ok_or_else(|| TranscriptionRunError::ArchivedRunNotFound(request.run_id.clone()))?;
     let settings = AppSettings::load_or_default();
-    let (cleanup_use_gpu, cleanup_gpu_layers) = cleanup_gpu_from_settings(&settings);
+    let (cleanup_use_gpu, cleanup_gpu_layers, cleanup_op_offload, cleanup_context_tokens) =
+        cleanup_gpu_from_settings(&settings);
 
     let transcript_text = original_run.entry.transcript_text.clone();
     let cleanup_model_id = request
@@ -1270,11 +1285,13 @@ where
         model_path: PathBuf::new(),
         supporting_context_text: original_run.supporting_context_text.clone(),
         ocr_text: original_run.ocr_text.clone(),
-        correction_memory_text: load_correction_store().prompt_memory_text(),
+        correction_memory_text: correction_memory_text_for(&transcript_text),
         prompt_profile: prompt_profile.clone(),
         custom_prompt_text,
         cleanup_use_gpu,
         cleanup_gpu_layers,
+        cleanup_op_offload,
+        cleanup_context_tokens,
     };
     record_cleanup(&mut entry, &supporting_context, |_transcript_text| {
         cleanup(&cleanup_model_id, cleanup_request)
@@ -1421,7 +1438,7 @@ fn sanitize_insert_text(text: &str) -> String {
 fn transcript_entry_from_result(result: TranscriptionResult) -> TranscriptEntry {
     TranscriptEntry::new(
         result.wav_path,
-        result.transcript_text,
+        pepperx_asr::strip_unk_tokens(&result.transcript_text),
         result.backend_name,
         result.model_name,
         std::time::Duration::from_millis(result.elapsed_ms),
@@ -1486,7 +1503,8 @@ fn archive_transcription_result_with_default_cleanup_and_friendly_insert(
         );
     }
 
-    let (cleanup_use_gpu, cleanup_gpu_layers) = cleanup_gpu_from_settings(&settings);
+    let (cleanup_use_gpu, cleanup_gpu_layers, cleanup_op_offload, cleanup_context_tokens) =
+        cleanup_gpu_from_settings(&settings);
     let prompt_profile = settings.cleanup_prompt_profile.clone();
     let custom_prompt_text = settings.effective_cleanup_custom_prompt();
     let cache_root = default_cache_root();
@@ -1498,7 +1516,7 @@ fn archive_transcription_result_with_default_cleanup_and_friendly_insert(
         runtime_metadata,
         move |transcript_text| {
             let model_path = configured_cleanup_model_path_with(&settings, &cache_root)?;
-            let correction_memory_text = load_correction_store().prompt_memory_text();
+            let correction_memory_text = correction_memory_text_for(transcript_text);
             safe_run_cleanup(&CleanupRequest {
                 transcript_text: transcript_text.into(),
                 model_path,
@@ -1509,6 +1527,8 @@ fn archive_transcription_result_with_default_cleanup_and_friendly_insert(
                 custom_prompt_text: custom_prompt_text.clone(),
                 cleanup_use_gpu,
                 cleanup_gpu_layers,
+                cleanup_op_offload,
+                cleanup_context_tokens,
             })
         },
         |transcript_text| {
@@ -1627,34 +1647,147 @@ fn update_live_status_after_success(live_status: &SharedLiveStatus, entry: &Tran
         return;
     }
 
-    // Cleanup failed but insertion still succeeded with raw transcript — soft toast.
+    // Cleanup failed but insertion still succeeded with the raw transcript.
+    // Keep the notice until the next dictation replaces the live status.
     let cleanup_failed = entry
         .cleanup
         .as_ref()
         .map(|cleanup| !cleanup.succeeded)
         .unwrap_or(false);
     if cleanup_failed {
-        eprintln!(
-            "[Pepper X] cleanup fallback notice: {}",
-            entry
-                .cleanup
-                .as_ref()
-                .and_then(|c| c.failure_reason.as_deref())
-                .unwrap_or("unknown cleanup failure")
+        let reason = entry
+            .cleanup
+            .as_ref()
+            .and_then(|cleanup| cleanup.failure_reason.as_deref())
+            .unwrap_or("unknown cleanup failure");
+        eprintln!("[Pepper X] cleanup fallback notice: {reason}");
+        let settings = AppSettings::load_or_default();
+        let notice = cleanup_failure_notice(
+            reason,
+            pepperx_cleanup::clamp_cleanup_context_tokens(settings.cleanup_context_tokens),
+            settings.cleanup_use_gpu,
         );
-        let notice = LiveStatus::notice(CLEANUP_FALLBACK_NOTICE);
-        live_status.replace(notice.clone());
-        let live_status = live_status.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(CLEANUP_FALLBACK_NOTICE_VISIBILITY);
-            if live_status.snapshot() == notice {
-                live_status.replace(LiveStatus::ready());
-            }
-        });
+        live_status.replace(LiveStatus::notice(notice));
         return;
     }
 
     live_status.replace(LiveStatus::ready());
+}
+
+/// User-facing cleanup failure text: cause, raw insert, and the setting to change.
+pub(crate) fn cleanup_failure_notice(reason: &str, context_tokens: u32, use_gpu: bool) -> String {
+    let lowered = reason.to_ascii_lowercase();
+    if cleanup_reason_is_memory_failure(&lowered) {
+        return cleanup_memory_failure_notice(reason, context_tokens, use_gpu);
+    }
+    if lowered.contains("does not exist")
+        || lowered.contains("not configured")
+        || lowered.contains("is not supported")
+    {
+        return "The cleanup model is missing. The raw dictation was inserted.\nOpen Models, install or select a cleanup model, then dictate again.".into();
+    }
+    if lowered.contains("failed to load") {
+        return format!(
+            "The cleanup model could not be loaded. The raw dictation was inserted.\n{}\nOpen Models, check the cleanup model, then dictate again.",
+            cleanup_failure_brief(reason)
+        );
+    }
+    if lowered.contains("timed out") {
+        return "Cleanup timed out before the model finished. The raw dictation was inserted.\nDictate again. If this keeps happening, open Models and lower Context size.".into();
+    }
+    if lowered.contains("returned no text") {
+        return "The cleanup model returned no text. The raw dictation was inserted.\nDictate again.".into();
+    }
+    if lowered.contains("failed to create cleanup session")
+        || lowered.contains("failed to create context")
+        || lowered.contains("failed to prepare cleanup context")
+    {
+        let action = if use_gpu {
+            "Open Models, lower GPU layers or Context size, then dictate again."
+        } else {
+            "Open Models, lower Context size, then dictate again."
+        };
+        return format!(
+            "The cleanup model could not start a session. The raw dictation was inserted.\n{}\n{action}",
+            cleanup_failure_brief(reason)
+        );
+    }
+
+    format!(
+        "Cleanup could not finish. The raw dictation was inserted.\n{}\nOpen History for the full cleanup error, then dictate again.",
+        cleanup_failure_brief(reason)
+    )
+}
+
+fn cleanup_reason_is_memory_failure(lowered: &str) -> bool {
+    lowered.contains("out of memory")
+        || lowered.contains("cudamalloc failed")
+        || lowered.contains("failed to allocate compute")
+        || lowered.contains("failed to allocate a cuda")
+}
+
+fn cleanup_memory_failure_notice(reason: &str, context_tokens: u32, use_gpu: bool) -> String {
+    let cuda = reason.to_ascii_lowercase().contains("cuda");
+    let resource = if use_gpu || cuda {
+        "GPU memory"
+    } else {
+        "memory"
+    };
+    let needed = match cleanup_failure_alloc_mib(reason) {
+        Some(mib) if use_gpu || cuda => format!(
+            "llama.cpp needed {mib} MiB more on the GPU for a context of {context_tokens} tokens."
+        ),
+        Some(mib) => {
+            format!("llama.cpp needed {mib} MiB more for a context of {context_tokens} tokens.")
+        }
+        None if use_gpu || cuda => format!(
+            "llama.cpp could not allocate GPU memory for a context of {context_tokens} tokens."
+        ),
+        None => {
+            format!("llama.cpp could not allocate memory for a context of {context_tokens} tokens.")
+        }
+    };
+    let reported = if cuda || reason.to_ascii_lowercase().contains("out of memory") {
+        if cuda {
+            " CUDA reported: out of memory."
+        } else {
+            " The runtime reported: out of memory."
+        }
+    } else {
+        ""
+    };
+    let action = if use_gpu {
+        "Open Models, lower GPU layers or Context size, then dictate again."
+    } else {
+        "Open Models, lower Context size, then dictate again."
+    };
+    format!(
+        "The cleanup model could not reserve {resource}. The raw dictation was inserted.\n{needed}{reported}\n{action}"
+    )
+}
+
+fn cleanup_failure_alloc_mib(reason: &str) -> Option<u32> {
+    let marker = "allocating ";
+    let start = reason.find(marker)? + marker.len();
+    let rest = reason.get(start..)?;
+    let end = rest.find(" MiB")?;
+    let value: f64 = rest[..end].trim().parse().ok()?;
+    Some(value.round() as u32)
+}
+
+fn cleanup_failure_brief(reason: &str) -> String {
+    let line = reason
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or(reason.trim());
+    const LIMIT: usize = 180;
+    if line.chars().count() <= LIMIT {
+        line.to_string()
+    } else {
+        let clipped: String = line.chars().take(LIMIT.saturating_sub(1)).collect();
+        format!("{clipped}…")
+    }
 }
 
 fn describe_asr_error(error: &TranscriptionError) -> String {
@@ -1800,6 +1933,18 @@ fn configured_cleanup_model_path_with(
     configured_cleanup_model_path_for_model_id(&settings.preferred_cleanup_model, cache_root)
 }
 
+fn configured_cleanup_model_name_for_log() -> String {
+    let name = AppSettings::load_or_default()
+        .preferred_cleanup_model
+        .trim()
+        .to_string();
+    if name.is_empty() {
+        String::from("unknown")
+    } else {
+        name
+    }
+}
+
 #[cfg(test)]
 fn configured_cleanup_model_path_for_model_id_with(
     model_id: &str,
@@ -1839,6 +1984,13 @@ fn record_cleanup<F>(
 ) where
     F: FnOnce(&str) -> Result<CleanupResult, CleanupError>,
 {
+    if entry.transcript_text.trim().is_empty() {
+        if verbose_logging() {
+            eprintln!("[Pepper X] cleanup skipped: empty transcript");
+        }
+        entry.cleanup = None;
+        return;
+    }
     entry.cleanup = Some(match cleanup(&entry.transcript_text) {
         Ok(result) => cleanup_diagnostics_from_result(result),
         Err(error) => {
@@ -1867,7 +2019,7 @@ fn cleanup_diagnostics_from_error(
         error.backend_name(),
         error
             .model_name()
-            .unwrap_or_else(|| String::from("unknown")),
+            .unwrap_or_else(configured_cleanup_model_name_for_log),
         error.to_string(),
     );
     diagnostics.used_ocr = used_ocr_context;
@@ -1906,6 +2058,10 @@ pub(crate) fn load_correction_store() -> CorrectionStore {
     })
 }
 
+fn correction_memory_text_for(transcript: &str) -> Option<String> {
+    load_correction_store().prompt_memory_text_for(transcript)
+}
+
 fn record_friendly_insert<F>(
     entry: &mut TranscriptEntry,
     insert_text: &str,
@@ -1914,6 +2070,19 @@ fn record_friendly_insert<F>(
 where
     F: FnOnce(&str) -> Result<FriendlyInsertOutcome, FriendlyInsertRunError>,
 {
+    if insert_text.trim().is_empty() {
+        if verbose_logging() {
+            eprintln!("[Pepper X] insertion skipped: empty transcript");
+        }
+        entry.insertion = Some(InsertionDiagnostics::failed(
+            "none",
+            "none",
+            "empty transcript",
+        ));
+        entry.learning = None;
+        return Ok(());
+    }
+
     match insert(insert_text) {
         Ok(outcome) => {
             entry.insertion = Some(insertion_diagnostics_from_outcome(outcome));
@@ -2479,6 +2648,8 @@ mod app_shell {
                     custom_prompt_text: None,
                     cleanup_use_gpu: false,
                     cleanup_gpu_layers: 0,
+                    cleanup_op_offload: false,
+                    cleanup_context_tokens: 4096,
                 })
             },
         )
@@ -2804,7 +2975,7 @@ mod app_shell {
             entry.cleanup,
             Some(CleanupDiagnostics {
                 backend_name: "llama.cpp".into(),
-                model_name: "unknown".into(),
+                model_name: "missing.gguf".into(),
                 cleaned_text: None,
                 elapsed_ms: 0,
                 used_ocr: true,
@@ -2933,6 +3104,76 @@ mod app_shell {
         std::thread::sleep(Duration::from_millis(50));
 
         assert_eq!(live_status.snapshot(), LiveStatus::ready());
+    }
+
+    #[test]
+    fn live_status_runtime_keeps_cleanup_failure_notice_until_the_next_dictation() {
+        let live_status = SharedLiveStatus::new();
+        let mut entry = TranscriptEntry::new(
+            "/tmp/live-status.wav",
+            "hello from pepper x",
+            "parakeet-rs",
+            MODEL_NAME,
+            Duration::from_millis(42),
+        );
+        entry.cleanup = Some(CleanupDiagnostics::failed(
+            "llama.cpp",
+            "MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
+            "failed to create cleanup session for MiniCPM5-15B-A2.5B-Q4_K_M.gguf: failed to create context: ggml_backend_cuda_buffer_type_alloc_buffer: allocating 1554.00 MiB on device 0: cudaMalloc failed: out of memory",
+        ));
+        entry.insertion = Some(InsertionDiagnostics::succeeded(
+            "atspi-editable-text",
+            "Text Editor",
+        ));
+
+        update_live_status_after_success(&live_status, &entry);
+        match live_status.snapshot() {
+            LiveStatus::Notice(message) => {
+                assert!(message.contains("raw dictation was inserted"));
+                assert!(message.contains("1554 MiB"));
+            }
+            other => panic!("expected cleanup failure notice, got {other:?}"),
+        }
+
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(matches!(live_status.snapshot(), LiveStatus::Notice(_)));
+    }
+
+    #[test]
+    fn cleanup_failure_notice_explains_gpu_memory_and_the_setting_to_change() {
+        let notice = cleanup_failure_notice(
+            "failed to create cleanup session for MiniCPM5-15B-A2.5B-Q4_K_M.gguf: failed to create context: ggml_backend_cuda_buffer_type_alloc_buffer: allocating 1554.00 MiB on device 0: cudaMalloc failed: out of memory",
+            3072,
+            true,
+        );
+        assert_eq!(
+            notice,
+            "The cleanup model could not reserve GPU memory. The raw dictation was inserted.\nllama.cpp needed 1554 MiB more on the GPU for a context of 3072 tokens. CUDA reported: out of memory.\nOpen Models, lower GPU layers or Context size, then dictate again."
+        );
+    }
+
+    #[test]
+    fn cleanup_failure_notice_covers_missing_model_load_timeout_and_empty_reply() {
+        assert!(cleanup_failure_notice(
+            "cleanup model path does not exist: /tmp/missing.gguf",
+            4096,
+            true,
+        )
+        .contains("The cleanup model is missing"));
+        assert!(cleanup_failure_notice(
+            "failed to load cleanup model /tmp/model.gguf: invalid magic",
+            4096,
+            true,
+        )
+        .contains("could not be loaded"));
+        assert!(
+            cleanup_failure_notice("cleanup helper timed out waiting for a chunk", 4096, true,)
+                .contains("timed out")
+        );
+        assert!(
+            cleanup_failure_notice("cleanup model MiniCPM5 returned no text", 4096, true,)
+                .contains("returned no text")
+        );
     }
 
     #[test]

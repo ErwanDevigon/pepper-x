@@ -52,6 +52,24 @@ mod tests {
     }
 
     #[test]
+    fn prompt_memory_text_for_keeps_only_rules_present_in_the_transcript() {
+        let mut store = CorrectionStore::new(temp_root("transcript-filter"));
+        store.add_replacement_rule("PaperX", "Pepper-X");
+        store.add_replacement_rule("groc", "Grok");
+        store.add_replacement_rule("Mise du jour", "Mise à jour");
+        store.set_preferred_transcription("paperx traces", "Pepper-X traces");
+
+        let prompt_memory = store
+            .prompt_memory_text_for("Inspecte les traces de PaperX.")
+            .expect("matching hints should be present");
+
+        assert!(prompt_memory.contains("- PaperX => Pepper-X"));
+        assert!(!prompt_memory.contains("groc => Grok"));
+        assert!(!prompt_memory.contains("Mise du jour => Mise à jour"));
+        assert!(!prompt_memory.contains("Preferred transcript examples:"));
+    }
+
+    #[test]
     fn correction_persists_and_reloads_store() {
         let root = temp_root("persist-reload");
         let mut store = CorrectionStore::new(root.clone());

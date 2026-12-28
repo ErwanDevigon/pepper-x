@@ -69,6 +69,8 @@ pub fn run() {
     adw::init().expect("failed to initialize GTK/libadwaita");
 
     let settings = AppSettings::load_or_default();
+    let _capture_keepalive =
+        pepperx_audio::CaptureKeepalive::start(settings.preferred_microphone.clone());
     let setup_state = AppSetupState::load_or_default();
     let app = build_application();
     let _background_hold = app.hold();
@@ -115,8 +117,12 @@ pub fn run() {
                     return;
                 }
 
-                let (cleanup_use_gpu, cleanup_gpu_layers) =
-                    crate::transcription::cleanup_gpu_from_settings(&settings);
+                let (
+                    cleanup_use_gpu,
+                    cleanup_gpu_layers,
+                    cleanup_op_offload,
+                    cleanup_context_tokens,
+                ) = crate::transcription::cleanup_gpu_from_settings(&settings);
                 let request = CleanupRequest {
                     transcript_text: String::new(),
                     model_path: readiness.install_path,
@@ -127,6 +133,8 @@ pub fn run() {
                     custom_prompt_text: settings.effective_cleanup_custom_prompt(),
                     cleanup_use_gpu,
                     cleanup_gpu_layers,
+                    cleanup_op_offload,
+                    cleanup_context_tokens,
                 };
                 prefill_cleanup_system_prompt(&request);
             })
@@ -246,6 +254,10 @@ pub fn run() {
     if let Some(config) = shared_trigger_config {
         window.set_shared_trigger_config(config);
     }
+    let live_status_for_dismiss = live_status.clone();
+    window.set_overlay_dismiss_handler(move || {
+        live_status_for_dismiss.replace(pepperx_ipc::LiveStatus::ready());
+    });
 
     let status_pill = StatusPill::new();
 
@@ -306,6 +318,8 @@ pub fn run() {
 
 fn run_headless() {
     let settings = AppSettings::load_or_default();
+    let _capture_keepalive =
+        pepperx_audio::CaptureKeepalive::start(settings.preferred_microphone.clone());
     let (command_sender, command_receiver) = mpsc::channel::<AppCommand>();
     let live_status = SharedLiveStatus::new();
     let service_handle = ServiceHandle::start(
@@ -452,6 +466,7 @@ fn install_command_pump(
                 UiWake::Status(status) => {
                     window.set_live_status(&status);
                     status_pill.set_live_status(&status);
+                    update_cleanup_failure_notification(&app, &status);
                 }
                 UiWake::ExtensionConnected(connected) => {
                     app_model.update_extension_connected(connected);
@@ -459,6 +474,19 @@ fn install_command_pump(
             }
         }
     });
+}
+
+const CLEANUP_FAILURE_NOTIFICATION_ID: &str = "cleanup-failed";
+
+fn update_cleanup_failure_notification(app: &adw::Application, status: &pepperx_ipc::LiveStatus) {
+    match status {
+        pepperx_ipc::LiveStatus::Notice(message) => {
+            let notification = gtk::gio::Notification::new("Pepper X cleanup failed");
+            notification.set_body(Some(message));
+            app.send_notification(Some(CLEANUP_FAILURE_NOTIFICATION_ID), &notification);
+        }
+        _ => app.withdraw_notification(CLEANUP_FAILURE_NOTIFICATION_ID),
+    }
 }
 
 #[cfg(test)]

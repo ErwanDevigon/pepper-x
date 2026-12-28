@@ -19,7 +19,7 @@ A fresh settings file leaves transcription on CPU and cleanup on the GPU. If **U
 
 - **Hold Alt+Super** (configurable) to record. Release to stop. There is also a toggle shortcut.
 - **Transcription** after release for Fluid Speech Pro and Parakeet Ultra. Nemotron streams during the hold, then flushes on release.
-- **Cleanup** with Qwen 3.5 or MiniCPM5: fillers, punctuation, capitalization, self-corrections. The Qwen prompt closes the think block so the model does not answer with `Thinking Process:`. MiniCPM5 opens the `<|assistant-output|>` channel the same way.
+- **Cleanup** with Qwen 3.5 or MiniCPM5: fillers, punctuation, capitalization, self-corrections. The Qwen prompt closes the think block so the model does not answer with `Thinking Process:`. MiniCPM5 opens the `<|assistant-output|>` channel the same way. If cleanup fails, Pepper X inserts the raw dictation, keeps a notice with the cause until the next dictation or a click on that notice, and sends a desktop notification.
 - **Insertion** into the focused widget: AT-SPI first, then a clipboard paste, then an XKB-aware uinput helper for apps that ignore accessibility.
 - **Widget context** for cleanup: the accessible text around the caret, not a screenshot.
 - **Optional speaker filter** (experimental).
@@ -174,8 +174,8 @@ The helper reads the active XKB layout (not a hard-coded US map): `PEPPERX_XKB_L
 - **Recording** — hold shortcut, toggle shortcut, microphone, sounds, speaker filter, test dictation.
 - **Cleanup** — on/off, widget context, prompt profile, custom prompt. **Enable cleanup** stays on this page.
 - **Corrections** — preferred spellings and mishear replacements.
-- **Models** — **Use GPU for transcription** (off by default), transcription model, language dropdown for multilingual Nemotron only, cleanup model, **Use GPU for cleanup** (on by default), then GPU layers. There is no layer count for the transcription model.
-- **History** — replay a recording with other models, edit the prompt, diff, playback.
+- **Models** — **Use GPU for transcription** (off by default), transcription model, language dropdown for multilingual Nemotron only, cleanup model, **Use GPU for cleanup** (on by default), GPU layers, **Op offload** (off by default), then **Context size** (4096 tokens by default, from 2048 to 16384). Off keeps RAM-resident cleanup layers on the CPU. A larger context keeps the end of a long dictation and uses more memory. There is no layer count for the transcription model.
+- **History** — replay a recording with other models, edit the prompt, diff, playback. A failed cleanup stays marked on the run, with the cause and the full helper error. The raw dictation is still inserted.
 - **General** — launch at login.
 - **Diagnostics** — runtime status.
 

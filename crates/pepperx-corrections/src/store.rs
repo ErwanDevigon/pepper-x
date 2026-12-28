@@ -8,6 +8,37 @@ use std::path::PathBuf;
 
 const STORE_FILE_NAME: &str = "corrections.jsonl";
 
+fn source_appears_in_transcript(transcript: &str, source: &str) -> bool {
+    let needle = source.trim();
+    if needle.is_empty() {
+        return false;
+    }
+
+    let haystack = transcript.to_lowercase();
+    let needle = needle.to_lowercase();
+    let mut search_from = 0;
+    while let Some(relative) = haystack[search_from..].find(&needle) {
+        let start = search_from + relative;
+        let end = start + needle.len();
+        let before_ok = haystack[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !ch.is_alphanumeric());
+        let after_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|ch| !ch.is_alphanumeric());
+        if before_ok && after_ok {
+            return true;
+        }
+        search_from = start + needle.chars().next().map(char::len_utf8).unwrap_or(1);
+        if search_from >= haystack.len() {
+            break;
+        }
+    }
+    false
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreferredTranscription {
     pub source: String,
@@ -136,33 +167,64 @@ impl CorrectionStore {
     }
 
     pub fn prompt_memory_text(&self) -> Option<String> {
-        if self.preferred_transcriptions.is_empty() && self.replacement_rules.is_empty() {
-            return None;
-        }
-
-        let mut lines = Vec::new();
-
-        if !self.preferred_transcriptions.is_empty() {
-            lines.push(String::from("Preferred transcript examples:"));
-            for (source, replacement) in &self.preferred_transcriptions {
-                lines.push(format!("- raw: {source}"));
-                lines.push(format!("  preferred: {replacement}"));
-            }
-        }
-
-        if !self.replacement_rules.is_empty() {
-            if !lines.is_empty() {
-                lines.push(String::new());
-            }
-            lines.push(String::from("Preferred replacements:"));
-            for (source, replacement) in &self.replacement_rules {
-                lines.push(format!("- {source} => {replacement}"));
-            }
-        }
-
-        Some(lines.join("\n"))
+        format_prompt_memory(
+            self.preferred_transcriptions.iter(),
+            self.replacement_rules.iter(),
+        )
     }
 
+    /// Correction hints limited to entries whose source appears in `transcript`.
+    /// The cleanup context is small, so unrelated rules must not crowd out the
+    /// ones that can actually apply to the current dictation.
+    pub fn prompt_memory_text_for(&self, transcript: &str) -> Option<String> {
+        let preferred = self
+            .preferred_transcriptions
+            .iter()
+            .filter(|(source, _)| source_appears_in_transcript(transcript, source));
+        let replacements = self
+            .replacement_rules
+            .iter()
+            .filter(|(source, _)| source_appears_in_transcript(transcript, source));
+        format_prompt_memory(preferred, replacements)
+    }
+}
+
+fn format_prompt_memory<'a, P, R>(preferred: P, replacements: R) -> Option<String>
+where
+    P: IntoIterator<Item = (&'a String, &'a String)>,
+    R: IntoIterator<Item = (&'a String, &'a String)>,
+{
+    let mut lines = Vec::new();
+    let mut preferred_lines = Vec::new();
+    for (source, replacement) in preferred {
+        preferred_lines.push(format!("- raw: {source}"));
+        preferred_lines.push(format!("  preferred: {replacement}"));
+    }
+    if !preferred_lines.is_empty() {
+        lines.push(String::from("Preferred transcript examples:"));
+        lines.extend(preferred_lines);
+    }
+
+    let mut replacement_lines = Vec::new();
+    for (source, replacement) in replacements {
+        replacement_lines.push(format!("- {source} => {replacement}"));
+    }
+    if !replacement_lines.is_empty() {
+        if !lines.is_empty() {
+            lines.push(String::new());
+        }
+        lines.push(String::from("Preferred replacements:"));
+        lines.extend(replacement_lines);
+    }
+
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines.join("\n"))
+    }
+}
+
+impl CorrectionStore {
     /// Clear the store file and rewrite it with the current in-memory state.
     /// Call this after using `set_all_preferred_transcriptions` / `set_all_replacement_rules`
     /// to compact the event log.

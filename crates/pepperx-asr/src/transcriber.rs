@@ -114,9 +114,11 @@ pub fn transcribe_wav(
     debug_assert_eq!(decoded.sample_rate, TARGET_SAMPLE_RATE);
 
     let start = Instant::now();
-    let transcript_text = model
-        .transcribe_audio(&decoded.samples)
-        .map_err(|_| TranscriptionError::DecodeFailed(request.wav_path.clone()))?;
+    let transcript_text = strip_unk_tokens(
+        &model
+            .transcribe_audio(&decoded.samples)
+            .map_err(|_| TranscriptionError::DecodeFailed(request.wav_path.clone()))?,
+    );
 
     Ok(TranscriptionResult {
         wav_path: canonical_source_path,
@@ -177,7 +179,7 @@ impl StreamingTranscriber {
             self.pending.drain(..STREAMING_CHUNK_SAMPLES);
         }
 
-        Ok(self.model.get_transcript())
+        Ok(strip_unk_tokens(&self.model.get_transcript()))
     }
 
     /// Flush any remaining buffered samples (zero-padded to a full 560ms
@@ -194,12 +196,12 @@ impl StreamingTranscriber {
 
             self.pending.clear();
         }
-        Ok(self.model.get_transcript())
+        Ok(strip_unk_tokens(&self.model.get_transcript()))
     }
 
     /// Return the current transcript without flushing pending samples.
     pub fn transcript(&self) -> String {
-        self.model.get_transcript()
+        strip_unk_tokens(&self.model.get_transcript())
     }
 
     /// Reset the model state for a new utterance.
@@ -362,6 +364,33 @@ fn is_parakeet_tdt_dir(model_dir: &Path) -> bool {
         && model_dir.join("vocab.txt").is_file()
 }
 
+/// Streaming loads Nemotron (`encoder.onnx`). Parakeet TDT directories use batch ASR.
+pub fn model_dir_supports_streaming(model_dir: &Path) -> bool {
+    model_dir.is_dir() && !is_parakeet_tdt_dir(model_dir)
+}
+
+/// Drop ASR `<unk>` markers and collapse the spaces they leave behind.
+pub fn strip_unk_tokens(text: &str) -> String {
+    if !text.contains("<unk>") {
+        return text.to_string();
+    }
+    let stripped = text.replace("<unk>", " ");
+    let mut out = String::with_capacity(stripped.len());
+    let mut prev_space = false;
+    for ch in stripped.chars() {
+        if ch == ' ' {
+            if !prev_space {
+                out.push(' ');
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+            out.push(ch);
+        }
+    }
+    out.trim().to_string()
+}
+
 fn transcribe_wav_tdt(
     request: &TranscriptionRequest,
 ) -> Result<TranscriptionResult, TranscriptionError> {
@@ -384,7 +413,7 @@ fn transcribe_wav_tdt(
 
     Ok(TranscriptionResult {
         wav_path: canonical_source_path,
-        transcript_text: transcript.text,
+        transcript_text: strip_unk_tokens(&transcript.text),
         backend_name: BACKEND_NAME.to_string(),
         model_name: request.model_name.clone(),
         elapsed_ms: start.elapsed().as_millis() as u64,
@@ -589,5 +618,29 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir().join(format!("pepper-x-asr-{suffix}-{unique}"))
+    }
+
+    #[test]
+    fn strip_unk_tokens_removes_markers_and_extra_spaces() {
+        assert_eq!(
+            strip_unk_tokens("Remets <unk>use backups<unk> ici"),
+            "Remets use backups ici"
+        );
+        assert_eq!(strip_unk_tokens("bouton UseGPU"), "bouton UseGPU");
+    }
+
+    #[test]
+    fn parakeet_tdt_dir_does_not_support_streaming() {
+        let model_dir = unique_test_root("tdt-streaming");
+        fs::create_dir_all(&model_dir).unwrap();
+        for name in [
+            "encoder-model.onnx",
+            "decoder_joint-model.onnx",
+            "vocab.txt",
+        ] {
+            fs::write(model_dir.join(name), b"not-a-model").unwrap();
+        }
+        assert!(!model_dir_supports_streaming(&model_dir));
+        let _ = fs::remove_dir_all(&model_dir);
     }
 }

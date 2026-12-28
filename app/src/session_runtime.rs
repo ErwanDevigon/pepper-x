@@ -280,6 +280,9 @@ impl LiveRuntimeHandle {
         // Also check for the PEPPERX_PARAKEET_MODEL_DIR env override.
         let model_dir = crate::transcript_log::nonempty_env_path("PEPPERX_PARAKEET_MODEL_DIR")
             .unwrap_or(readiness.install_path);
+        if !pepperx_asr::model_dir_supports_streaming(&model_dir) {
+            return None;
+        }
 
         let target_lang = if crate::settings::asr_model_is_multilingual(model_id) {
             let lang =
@@ -344,9 +347,10 @@ impl LiveRuntimeHandle {
             return;
         }
 
-        let correction_memory_text =
-            crate::transcription::load_correction_store().prompt_memory_text();
-        let (cleanup_use_gpu, cleanup_gpu_layers) =
+        // Prefill runs before the transcript exists. Matching hints are added
+        // later, once ASR text is available.
+        let correction_memory_text = None;
+        let (cleanup_use_gpu, cleanup_gpu_layers, cleanup_op_offload, cleanup_context_tokens) =
             crate::transcription::cleanup_gpu_from_settings(&settings);
 
         let request = CleanupRequest {
@@ -359,6 +363,8 @@ impl LiveRuntimeHandle {
             custom_prompt_text: settings.effective_cleanup_custom_prompt(),
             cleanup_use_gpu,
             cleanup_gpu_layers,
+            cleanup_op_offload,
+            cleanup_context_tokens,
         };
 
         // Fire and forget on a background thread.
