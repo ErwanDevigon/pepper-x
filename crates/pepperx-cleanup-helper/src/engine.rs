@@ -256,33 +256,6 @@ pub fn decode_utf8_bytes(bytes: &[u8]) -> String {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{decode_utf8_bytes, decode_utf8_prefix};
-
-    #[test]
-    fn split_c_cedilla_survives_joined_decode() {
-        // "Ça" is C3 87 61. A per-token lossy decode of the first byte becomes U+FFFD.
-        let first = [0xC3];
-        let second = [0x87, b'a'];
-        assert_eq!(decode_utf8_prefix(&first), "");
-        let mut joined = first.to_vec();
-        joined.extend_from_slice(&second);
-        assert_eq!(decode_utf8_bytes(&joined), "Ça");
-        assert_eq!(decode_utf8_prefix(&joined), "Ça");
-    }
-
-    #[test]
-    fn split_o_circumflex_survives_joined_decode() {
-        // "ô" is C3 B4.
-        let mut joined = vec![0xC3];
-        assert_eq!(decode_utf8_prefix(&joined), "");
-        joined.push(0xB4);
-        joined.extend_from_slice("ter".as_bytes());
-        assert_eq!(decode_utf8_bytes(&joined), "ôter");
-    }
-}
-
 #[cfg(feature = "system-llama")]
 impl Drop for Model {
     fn drop(&mut self) {
@@ -375,5 +348,32 @@ impl Drop for Sampler {
         if !self.ptr.is_null() {
             unsafe { ffi::llama_sampler_free(self.ptr) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode_utf8_bytes, decode_utf8_prefix};
+
+    #[test]
+    fn split_c_cedilla_survives_joined_decode() {
+        // "Ça" is C3 87 61. A per-token lossy decode of the first byte becomes U+FFFD.
+        let first = [0xC3];
+        let second = [0x87, b'a'];
+        assert_eq!(decode_utf8_prefix(&first), "");
+        let mut joined = first.to_vec();
+        joined.extend_from_slice(&second);
+        assert_eq!(decode_utf8_bytes(&joined), "Ça");
+        assert_eq!(decode_utf8_prefix(&joined), "Ça");
+    }
+
+    #[test]
+    fn split_o_circumflex_survives_joined_decode() {
+        // "ô" is C3 B4.
+        let mut joined = vec![0xC3];
+        assert_eq!(decode_utf8_prefix(&joined), "");
+        joined.push(0xB4);
+        joined.extend_from_slice("ter".as_bytes());
+        assert_eq!(decode_utf8_bytes(&joined), "ôter");
     }
 }
