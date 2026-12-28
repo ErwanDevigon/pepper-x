@@ -559,7 +559,9 @@ fn answer_text(text: &str) -> String {
     strip_chat_control_tags(&strip_think_blocks(text))
         .lines()
         .map(str::trim)
-        .filter(|line| !line.is_empty() && !is_thinking_preamble(line) && !is_chat_control_line(line))
+        .filter(|line| {
+            !line.is_empty() && !is_thinking_preamble(line) && !is_chat_control_line(line)
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }

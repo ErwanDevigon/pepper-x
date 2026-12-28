@@ -111,9 +111,9 @@ mod cleanup_runtime {
             cleanup_gpu_layers: 0,
         });
 
-        assert!(prompt.ends_with(
-            "<|im_start|>assistant\n<think>\n\n</think>\n\n<|assistant-output|>"
-        ));
+        assert!(
+            prompt.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n<|assistant-output|>")
+        );
     }
 
     #[test]
