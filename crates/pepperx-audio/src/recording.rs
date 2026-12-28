@@ -1234,7 +1234,7 @@ mod recording_runtime {
     fn leading_capture_transient_is_removed_before_speech() {
         let sample_rate = 16_000;
         let mut samples = vec![-1.0; sample_rate]; // 1s of wake-up rail
-        samples.extend(std::iter::repeat(0.2).take(sample_rate / 2)); // decaying DC
+        samples.extend(std::iter::repeat_n(0.2, sample_rate / 2)); // decaying DC
         let speech_start = samples.len();
         for index in 0..sample_rate / 2 {
             let sample = if index % 2 == 0 { 0.2 } else { -0.2 };
