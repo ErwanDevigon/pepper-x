@@ -2585,7 +2585,7 @@ mod app_shell {
             entry.cleanup,
             Some(CleanupDiagnostics::failed(
                 "llama.cpp",
-                "unknown",
+                "missing.gguf",
                 "cleanup model path does not exist: /tmp/missing.gguf",
             ))
         );
@@ -2665,7 +2665,7 @@ mod app_shell {
             entry.cleanup,
             Some(CleanupDiagnostics::failed(
                 "llama.cpp",
-                "unknown",
+                "Qwen3.5-2B-Q4_K_M.gguf",
                 format!(
                     "cleanup model path does not exist: {}",
                     expected_model_path.display()
