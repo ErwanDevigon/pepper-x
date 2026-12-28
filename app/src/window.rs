@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use crate::app_model::{RuntimeReadinessSummary, SettingsSurfaceState};
 use crate::history_view::build_history_browser;
-use crate::overlay::OverlayView;
+use crate::overlay::{OverlayDismissHandler, OverlayView};
 use crate::settings_view::SettingsView;
 use pepperx_models::{ModelInventoryEntry, ModelKind};
 
@@ -60,7 +60,7 @@ pub struct MainWindow {
     rerun_cleanup: Option<RerunCleanupFn>,
     play_audio: Option<Rc<dyn Fn(PathBuf)>>,
     live_status: Rc<RefCell<LiveStatus>>,
-    overlay_dismiss: Rc<RefCell<Option<Rc<dyn Fn()>>>>,
+    overlay_dismiss: OverlayDismissHandler,
     state: Rc<RefCell<Option<WindowState>>>,
     shared_trigger_config: Option<SharedTriggerConfig>,
 }

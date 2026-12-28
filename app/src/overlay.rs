@@ -3,6 +3,8 @@ use pepperx_ipc::LiveStatus;
 use std::cell::RefCell;
 use std::rc::Rc;
 
+pub(crate) type OverlayDismissHandler = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverlayPresentation {
     pub headline: String,
@@ -97,7 +99,7 @@ pub struct OverlayView {
     headline: gtk::Label,
     detail: gtk::Label,
     current_status: Rc<RefCell<LiveStatus>>,
-    dismiss_handler: Rc<RefCell<Option<Rc<dyn Fn()>>>>,
+    dismiss_handler: OverlayDismissHandler,
 }
 
 impl OverlayView {
@@ -145,7 +147,7 @@ impl OverlayView {
         root.set_child(Some(&frame));
 
         let current_status = Rc::new(RefCell::new(LiveStatus::ready()));
-        let dismiss_handler = Rc::new(RefCell::new(None::<Rc<dyn Fn()>>));
+        let dismiss_handler: OverlayDismissHandler = Rc::new(RefCell::new(None));
         let click = gtk::GestureClick::new();
         let status_for_click = current_status.clone();
         let handler_for_click = dismiss_handler.clone();
